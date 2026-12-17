@@ -214,8 +214,13 @@ class PartySessionTest {
         assertEquals("g1", g2.ui.hostId)
         assertEquals(listOf("g1", "g2"), g1.ui.members.map { it.id })
 
+        val before = g2.events.size
         g1.session.leave(endForAll = true); wait(1000)
         assertTrue(g2.events.any { it == PartyEvent.Ended })
+        // The host's goodbye right behind its End must not make the other guest "the new host" (wrong toast).
+        val after = g2.events.drop(before)
+        assertEquals(1, after.count { it == PartyEvent.Ended }, "one Ended")
+        assertTrue(after.none { it is PartyEvent.Toast && "now the host" in it.text }, "no election after End: $after")
     }
 
     @Test fun `any member can control by default, host only turns it into a nudge`() = runTest {

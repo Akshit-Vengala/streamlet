@@ -159,6 +159,8 @@ class PlayerUi {
     var onHoldSpeed: (Double?) -> Unit = {}
     /** True while a hold-for-2x is active (shown as a badge). */
     var holding by mutableStateOf(false)
+    /** false = the hold changes nothing here (watch party guest: the host's hold speeds up everyone): no badge. */
+    var holdAllowed: () -> Boolean = { true }
     var onQuit: () -> Unit = {}
     var onStop: () -> Unit = {}
     var onScreenshot: () -> Unit = {}
@@ -494,7 +496,7 @@ fun PlayerControls(ui: PlayerUi, toasts: Flow<String>) {
                 PromptButton("Next episode in $next  ›", primary = true) { ui.onNext() }
             } else if (ui.hasNext && ui.nextPrompt) PromptButton("Next episode  ›", primary = true) { ui.onNext() }
         }
-        if (ui.holding) {
+        if (ui.holding && ui.holdAllowed()) {
             Text("2x  ▶▶", Modifier.align(Alignment.TopCenter).padding(top = 24.dp).clip(RoundedCornerShape(20.dp))
                 .background(Color.Black.copy(0.65f)).padding(horizontal = 16.dp, vertical = 6.dp),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)

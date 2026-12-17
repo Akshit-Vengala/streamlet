@@ -34,7 +34,7 @@ internal object RealWiring {
         // Every extension is checked before its code loads (bytecode scan + a class loader walled off from the app).
         val guard = cloudstream.desktop.loader.PluginGuard(File(root, "plugins"))
         val loader = PluginLoader(entrypoint = DefaultEntrypoint(ContextProvider { ShimRuntime.context() }), guard = guard)
-        val repo = DesktopPluginRepository(File(root, "plugins"), loader = loader)
+        val repo = DesktopPluginRepository(File(root, "plugins"), loader = loader, appVersion = cloudstream.desktop.app.update.BuildInfo.version)
         fun items(r: cloudstream.desktop.loader.ScanReport, allowed: Set<cloudstream.desktop.loader.Capability>) = r.findings.map { f ->
             cloudstream.desktop.app.domain.SafetyItem(f.capability.name, f.capability.label, f.capability.dangerous, f.capability in allowed, f.examples.firstOrNull().orEmpty())
         }

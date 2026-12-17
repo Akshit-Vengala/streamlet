@@ -233,7 +233,15 @@ private class PlayerSession(
                 else -> { ui.speed = it; party.changeSpeed(it) }
             }
         }
-        ui.onHoldSpeed = { s -> if (!party.isActive) dp?.setSpeed(s ?: ui.speed) }
+        // Party host: the hold speeds up the whole room (room speed, back to the set speed on release).
+        ui.onHoldSpeed = { s ->
+            when {
+                !party.isActive -> dp?.setSpeed(s ?: ui.speed)
+                partyGuest -> if (s != null) c.services.toast("Only the host can speed up the party")
+                else -> party.changeSpeed(s ?: ui.speed)
+            }
+        }
+        ui.holdAllowed = { !partyGuest }
         ui.speed = if (party.isActive) 1.0 else settings.playbackSpeed.value
         if (ui.speed != 1.0) dp?.setSpeed(ui.speed)
         ui.onParty = { ui.extraDialog = { PartyDialog(c, onDismiss = { ui.extraDialog = null }) } }

@@ -152,6 +152,8 @@ class PartySession(
     private var startJob: Job? = null
     private var openJob: Job? = null
     private var left = false
+    /** The host ended the party: nothing after that (its goodbye, an election) may reach the UI. */
+    private var ended = false
     private var speedBefore = 1.0
     /** Host: do not judge its own drift before this (player still settling after a jump). */
     private var settleUntil = 0L
@@ -349,7 +351,7 @@ class PartySession(
     }
 
     private suspend fun handle(m: PartyMsg) {
-        if (m.to != null && m.to != selfId) return
+        if (ended || (m.to != null && m.to != selfId)) return
         val member = st.member(m.from) != null
         // Only members talk in the room (a non-member can only say Hello, or be the host welcoming us).
         if (!member && (m is Request || m is Status || m is Chat || m is React) && (st.isHost || welcomed)) return
@@ -366,7 +368,7 @@ class PartySession(
             is Chat -> _events.emit(PartyEvent.ChatLine(nameOf(m.from), m.text.take(500), self = false))
             is React -> _events.emit(PartyEvent.Reaction(nameOf(m.from), m.emoji.take(8), self = false))
             is Bye -> onBye(m.from)
-            is End -> if (m.from == st.hostId && !st.isHost) _events.emit(PartyEvent.Ended)
+            is End -> if (m.from == st.hostId && !st.isHost) { ended = true; _events.emit(PartyEvent.Ended) }
         }
     }
 

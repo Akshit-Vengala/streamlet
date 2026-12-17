@@ -66,11 +66,12 @@ object PartyShot {
                 c.party.start("")
                 val code = c.party.active.value!!.code
                 codeFile.writeText(code); log("party code written")
-                if (!waitFor(120_000, "guest joined") { (c.party.session?.ui?.value?.members?.size ?: 0) >= 2 }) return 2
-                // The guest resolves the title and its own source: the room waits for it (episode load).
-                waitFor(150_000, "guest ready (room playing, guest status ready)") {
+                val want = arg("--members")?.toInt() ?: 2
+                if (!waitFor(120_000, "$want members joined") { (c.party.session?.ui?.value?.members?.size ?: 0) >= want }) return 2
+                // The guests resolve the title and their own sources: the room waits for them (episode load).
+                waitFor(150_000, "guests ready (room playing, all statuses ready)") {
                     val u = c.party.session!!.ui.value
-                    u.statuses.size >= 2 && u.statuses.values.all { !it.buffering } && u.room.playing
+                    u.statuses.size >= want && u.statuses.values.all { !it.buffering } && u.room.playing
                 }
                 frames(15_000); status(); shot("1-playing")
                 log("ACTION pause"); c.party.session!!.pause(); frames(5000); status()
@@ -80,17 +81,24 @@ object PartyShot {
                 log("ACTION speed 1.0"); c.party.changeSpeed(1.0); frames(8000); status()
                 c.party.session!!.chat("hello from host")
                 frames(5000); status()
-                log("ACTION leave (hand host on)")
-                log("ACTION done"); frames(10_000)
+                log("ACTION leave (hand host on)"); c.party.leave(); frames(6000)
+                log("ACTION done")
             } else {
                 if (!waitFor(400_000, "code file") { codeFile.isFile && codeFile.readText().isNotBlank() }) return 2
                 val code = codeFile.readText().trim()
                 check(c.party.join(code, "")) { "bad code" }
                 val end = System.currentTimeMillis() + secs * 1000
                 var n = 0
+                var hostSince = 0L
                 while (System.currentTimeMillis() < end) {
                     frames(2000); status(); n++
                     if (n % 10 == 3) shot("t$n")
+                    if (c.party.active.value == null) { log("ok: party is closed for me (members left / ended)"); break }
+                    // Whoever the room hands the host role to ends the party for everyone after a while.
+                    if (c.party.session?.ui?.value?.isHost == true) {
+                        if (hostSince == 0L) { hostSince = System.currentTimeMillis(); log("became host") }
+                        else if (System.currentTimeMillis() - hostSince > 12_000) { log("ACTION end party for all"); c.party.leave(endForAll = true); frames(4000); break }
+                    }
                 }
                 log("chat: " + c.party.chat.value.joinToString(" | ") { "${it.name}:${it.text}" })
             }

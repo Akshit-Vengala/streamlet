@@ -18,7 +18,13 @@ import java.nio.file.StandardCopyOption
 fun defaultPluginsDir(): File = File(cloudstream.desktop.contracts.AppDirs.root, "plugins")
 
 private data class InstalledRecord(val info: PluginInfo, val cs3Path: String, val jarPath: String, val sha256: String)
-private data class State(val repos: List<RepoInfo> = emptyList(), val installed: List<InstalledRecord> = emptyList())
+/** A version that failed to load on app version [app]: not offered again until the app (or the plugin) changes. */
+private data class FailedUpdate(val version: Int, val fileHash: String?, val app: String)
+private data class State(
+    val repos: List<RepoInfo> = emptyList(),
+    val installed: List<InstalledRecord> = emptyList(),
+    val failedUpdates: Map<String, FailedUpdate> = emptyMap(),
+)
 
 /**
  * Layout under [root]:
@@ -31,6 +37,8 @@ class DesktopPluginRepository(
     http: HttpFetcher = JdkHttpFetcher(),
     useJsDelivr: Boolean = false,
     private val loader: PluginLoader = PluginLoader(),
+    /** This app's version: an update that failed to load is retried only after the app changes. */
+    private val appVersion: String = "",
 ) : PluginRepository {
     private val client = RepoClient(http, useJsDelivr)
     private val converter = PluginConverter(File(root, "jars"))
@@ -146,6 +154,9 @@ class DesktopPluginRepository(
             for (rec in state.installed.filter { it.info.repoUrl == repo.url }) {
                 val latest = avail.firstOrNull { it.internalName == rec.info.internalName } ?: continue
                 val outdated = latest.version > rec.info.version || latest.version == PLUGIN_VERSION_ALWAYS_UPDATE
+                val failed = state.failedUpdates[rec.info.internalName]
+                    ?.let { it.version == latest.version && it.fileHash == latest.fileHash && it.app == appVersion } == true
+                if (failed && latest.status != PROVIDER_STATUS_DOWN) continue
                 if (latest.status == PROVIDER_STATUS_DOWN || outdated) out += latest
             }
         }
@@ -183,6 +194,8 @@ class DesktopPluginRepository(
             writeState(state.copy(installed = state.installed.filter { it.info.internalName != internalName } + rec))
             if (wasLoaded) loader.load(rec.info.name, cs3, File(rec.jarPath)) else loader.unload(cs3)
             val g = loader.guard
+            if (res.blocked.isEmpty() || g == null) writeState(state.copy(failedUpdates =
+                state.failedUpdates + (internalName to FailedUpdate(latest.version, latest.fileHash, appVersion))))
             if (res.blocked.isNotEmpty() && g != null) {
                 // The new version gained something dangerous: keep the old one, offer "Allow and update".
                 g.pendingUpdates[PluginGuard.keyOf(cs3)] = g.report(File(inst.jarPath))
@@ -193,6 +206,7 @@ class DesktopPluginRepository(
             error("Version ${latest.version} of '${latest.name}' failed to load (${res.error.take(200)}); kept version ${rec.info.version}")
         }
         loader.guard?.pendingUpdates?.remove(PluginGuard.keyOf(cs3))
+        if (internalName in state.failedUpdates) writeState(state.copy(failedUpdates = state.failedUpdates - internalName))
         if (!wasLoaded) loader.unload(cs3)
         backup.delete()
         return inst

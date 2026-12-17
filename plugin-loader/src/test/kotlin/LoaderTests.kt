@@ -57,6 +57,18 @@ class RepoClientTest {
         assertTrue(repo.installed().isEmpty())
         dir.deleteRecursively()
     }
+
+    /** A version that failed to load is not offered again on the same app version; a new app version retries it. */
+    @Test fun failedUpdateSkippedUntilAppChanges() = runBlocking {
+        val dir = Files.createTempDirectory("cs-test").toFile()
+        File(dir, "state.json").writeText("""{"repos":[{"url":"https://x/repo.json","name":"R","pluginListUrls":["https://x/plugins.json"]}],
+            "installed":[{"info":{"internalName":"A","name":"A","version":1,"url":"https://x/A.cs3","repoUrl":"https://x/repo.json","status":1},
+            "cs3Path":"a.cs3","jarPath":"a.jar","sha256":"x"}],
+            "failedUpdates":{"A":{"version":3,"fileHash":"sha256-abc","app":"1.0.8"}}}""")
+        assertTrue(DesktopPluginRepository(dir, http, appVersion = "1.0.8").checkUpdates().isEmpty())
+        assertEquals(3, DesktopPluginRepository(dir, http, appVersion = "1.0.9").checkUpdates().single().version)
+        dir.deleteRecursively()
+    }
 }
 
 class ConverterCacheTest {
