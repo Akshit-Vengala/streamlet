@@ -31,7 +31,14 @@ import java.net.URI
 
 /** Where a player came from, so the UI can say plainly when it is not the real one. */
 data class PlayerHandle(val player: Player, val description: String, val real: Boolean, val embeddable: Boolean) {
-    fun release() { runCatching { player.stop() }; (player as? AutoCloseable)?.let { runCatching { it.close() } } }
+    /** Silent at once; freeing the player can take a while, so that happens off the calling (UI) thread. */
+    fun release() {
+        runCatching { player.stop() }
+        (player as? cloudstream.desktop.player.DesktopPlayer)?.let { p ->
+            Thread({ runCatching { p.release() }.onFailure { AppLog.get("player").warning("Could not free the player: $it") } }, "player-release")
+                .apply { isDaemon = true; start() }
+        }
+    }
 }
 
 fun interface PlayerSource { fun create(choice: PlayerChoice): PlayerHandle }

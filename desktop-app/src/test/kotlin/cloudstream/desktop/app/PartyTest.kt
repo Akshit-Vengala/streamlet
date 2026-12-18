@@ -101,6 +101,8 @@ class FakePlayer(private val clock: () -> Long, var media: MediaRef? = null) : P
     var seekStallMs = 0L
     var openDelayMs = 0L
     var canOpen = true
+    /** Episodes the party opened in this player (in the app: navigated to). */
+    val opened = ArrayList<String>()
     var seeks = 0
     val seekLog = ArrayList<Long>()
     var failNextPlay = false
@@ -127,7 +129,7 @@ class FakePlayer(private val clock: () -> Long, var media: MediaRef? = null) : P
     override suspend fun open(media: MediaRef): Boolean {
         delay(openDelayMs)
         if (!canOpen) return false
-        advance(); this.media = media; pos = 0.0; playing = false
+        advance(); this.media = media; pos = 0.0; playing = false; opened += media.episodeKey
         return true
     }
 }
@@ -352,6 +354,73 @@ class PartySessionTest {
         guest.session.rejoin(); wait(3000)
         assertTrue(guest.player.playing)
         assertNear(host.player.positionMs(), guest.player.positionMs(), 300, "back at the room position")
+    }
+
+    @Test fun `a host that browsed away and opens another video takes the room there, not back`() = runTest {
+        val host = peer("host", media = media("1"))
+        val guest = peer("guest")
+        host.session.host(ControlMode.HostOnly); runCurrent(); guest.session.join(); wait(3000)
+        host.session.play(); wait(3000)
+        host.session.detach(); host.player.media = null; wait(20_000) // left the player, browsing
+        assertEquals(emptyList(), host.player.opened, "nothing pulls a browsing host back")
+        assertTrue(guest.player.playing, "the room goes on")
+        host.session.changeEpisode(media("2")); wait(5000)
+        assertEquals(listOf("2"), host.player.opened, "the old video is never reopened")
+        assertEquals("2", guest.player.media?.episodeKey)
+        assertFalse(host.ui.detached)
+        assertTrue(host.player.playing && guest.player.playing)
+    }
+
+    @Test fun `a guest on their own is left alone until they rejoin`() = runTest {
+        val host = peer("host", media = media("1"))
+        val guest = peer("guest")
+        host.session.host(ControlMode.HostOnly); runCurrent(); guest.session.join(); wait(3000)
+        host.session.play(); wait(3000)
+        guest.player.opened.clear()
+        guest.session.detach(pause = false); guest.player.media = media("own"); guest.player.playing = true; wait(1000)
+        host.session.seek(50_000); wait(10_000)
+        host.session.changeEpisode(media("2")); wait(10_000)
+        assertEquals(emptyList(), guest.player.opened)
+        assertTrue(guest.player.playing, "their own video plays on")
+        guest.session.rejoin(); wait(5000)
+        assertEquals(listOf("2"), guest.player.opened)
+        assertNear(host.player.positionMs(), guest.player.positionMs(), 300, "rejoined in sync")
+    }
+
+    @Test fun `leaving while the room's video is still opening cancels it`() = runTest {
+        val host = peer("host", media = media("1"))
+        val guest = peer("guest")
+        guest.player.openDelayMs = 5000
+        host.session.host(); runCurrent(); guest.session.join(); wait(2000)
+        guest.session.detach(); wait(20_000)
+        assertEquals(emptyList(), guest.player.opened)
+    }
+
+    @Test fun `a member who may control and opens a video while away brings the room along`() = runTest {
+        val host = peer("host", media = media("1"))
+        val guest = peer("guest")
+        host.session.host(ControlMode.Everyone); runCurrent(); guest.session.join(); wait(3000)
+        guest.session.detach(); guest.player.media = null; wait(1000)
+        guest.player.opened.clear()
+        guest.session.changeEpisode(media("2")); wait(5000)
+        assertEquals("2", host.player.media?.episodeKey)
+        assertEquals(listOf("2"), guest.player.opened)
+        assertFalse(guest.ui.detached)
+        assertTrue(guest.player.playing)
+    }
+
+    @Test fun `a party can start without a video, its first one plays from the start however slow it opens`() = runTest {
+        val host = peer("host")
+        val guest = peer("guest", media = media("own"))
+        guest.player.playing = true
+        host.session.host(ControlMode.HostOnly); runCurrent(); guest.session.join(); wait(10_000)
+        assertTrue(guest.player.playing, "an empty room touches nobody's player")
+        assertEquals(0, guest.player.seeks)
+        guest.session.leave(); wait(1000)
+        host.player.openDelayMs = 40_000
+        host.session.changeEpisode(media("1")); wait(42_000)
+        assertTrue(host.player.playing)
+        assertTrue(host.player.positionMs() < 3000, "did not skip the time it took to open")
     }
 
     @Test fun `a guest that cannot open the episode is told and not waited for`() = runTest {

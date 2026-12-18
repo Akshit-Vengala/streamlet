@@ -34,6 +34,12 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
     override val state: StateFlow<PlayerState> get() = st
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var released = false
+    /** Native calls hold the read lock; [release] takes the write lock, so the mpv handle is never freed under a call. */
+    private val life = java.util.concurrent.locks.ReentrantReadWriteLock()
+    private inline fun <T> alive(gone: T, call: () -> T): T {
+        val l = life.readLock(); l.lock()
+        try { return if (released) gone else call() } finally { l.unlock() }
+    }
     @Volatile private var lastError: String? = null
     /** Last few mpv error-level log lines, attached to playback failures. Cleared on every open. */
     private val recentLog = ArrayDeque<String>()
@@ -95,8 +101,9 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
     }
 
     /** Saves the current frame as mpv renders it, subtitles included (not affected by windows covering the player). */
-    fun screenshotTo(file: java.io.File): Boolean =
+    fun screenshotTo(file: java.io.File): Boolean = alive(false) {
         initialized && api.mpv_command(h, arrayOf("screenshot-to-file", file.absolutePath, "subtitles", null)) >= 0
+    }
 
     /** Sets an mpv property (resize modes etc.): e.g. "panscan" "1.0", "keepaspect" "no". */
     fun setProperty(name: String, value: String) { if (initialized) setProp(name, value) }
@@ -114,11 +121,11 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
     fun property(name: String): String? = if (initialized) prop(name) else null
 
     /** Initialises mpv now (render mode: so the frame renderer exists before the first file is opened). */
-    fun start() = ensureInit()
+    fun start() = alive(Unit) { ensureInit() }
 
-    private fun prop(name: String): String? {
+    private fun prop(name: String): String? = alive(null) {
         val p = api.mpv_get_property_string(h, name) ?: return null
-        return try { p.getString(0, "UTF-8") } finally { api.mpv_free(p) }
+        try { p.getString(0, "UTF-8") } finally { api.mpv_free(p) }
     }
 
     // Every command / property change is QUEUED (mpv_command_async): a synchronous call blocks the caller - often the
@@ -132,12 +139,12 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
 
     private fun cmd(vararg a: String) { cmdId(*a) }
 
-    private fun cmdId(vararg a: String): Long {
+    private fun cmdId(vararg a: String): Long = alive(0L) {
         ensureInit()
         val id = replyIds.incrementAndGet()
         val rc = api.mpv_command_async(h, id, arrayOf(*a, null))
         if (rc < 0) lastError = "${a.first()} failed: ${api.mpv_error_string(rc)}"
-        return id
+        id
     }
 
     private fun drainEvents() {
@@ -193,8 +200,7 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
         }
     }
 
-    private fun poll() {
-        if (released) return
+    private fun poll() = alive(Unit) {
         drainEvents()
         val pos = prop("time-pos")?.toDoubleOrNull() ?: 0.0
         val dur = prop("duration")?.toDoubleOrNull() ?: 0.0
@@ -318,7 +324,7 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
     override fun seek(ms: Long) = cmd("seek", "%.3f".format(Locale.ROOT, ms / 1000.0), "absolute+exact")
     /** Relative seek done by mpv itself (no dependency on the UI's idea of the current position). */
     fun seekBy(deltaMs: Long) = cmd("seek", "%.3f".format(Locale.ROOT, deltaMs / 1000.0), "relative+exact")
-    override fun stop() { cmd("stop"); st.value = PlayerState(0, 0, false, false, null) }
+    override fun stop() { if (initialized) cmd("stop"); st.value = PlayerState(0, 0, false, false, null) }
 
     override fun setSubtitle(track: SubtitleSource?) {
         if (track == null) { setProp("sid", "no"); return }
@@ -430,7 +436,7 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
     override fun attachTo(component: Component) {
         attached = component
         wid = Native.getComponentID(component).toString()
-        if (initialized) api.mpv_set_property_string(h, "wid", wid!!)
+        alive(Unit) { if (initialized) api.mpv_set_property_string(h, "wid", wid!!) }
         component.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
                 when (e.keyCode) {
@@ -456,12 +462,16 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
         }
     }
 
+    /** Frees mpv. Waits for calls in progress (seconds if the graphics driver hangs): not on the UI thread. */
     override fun release() {
-        if (released) return
-        released = true
         scope.cancel()
-        runCatching { renderer?.release() } // the render context must be freed before the core is destroyed
-        renderer = null
-        api.mpv_terminate_destroy(h)
+        val l = life.writeLock(); l.lock()
+        try {
+            if (released) return
+            released = true
+            runCatching { renderer?.release() } // the render context must be freed before the core is destroyed
+            renderer = null
+            api.mpv_terminate_destroy(h)
+        } finally { l.unlock() }
     }
 }

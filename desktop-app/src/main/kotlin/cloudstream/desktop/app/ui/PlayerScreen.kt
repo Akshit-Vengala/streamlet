@@ -85,8 +85,8 @@ private class PlayerSession(
     private val mpv get() = h.player as? cloudstream.desktop.player.LibMpvPlayer
     private val dp get() = h.player as? cloudstream.desktop.player.DesktopPlayer
     private val party get() = c.party
-    /** In a watch party, and not its host: the room decides what plays (no own skipping, no own next episode). */
-    private val partyGuest get() = party.isActive && party.isGuest
+    /** Following a watch party, and not its host: the room decides what plays (no own skipping, no own next episode). */
+    private val partyGuest get() = party.inSync && party.isGuest
 
     /** This screen as the watch party sees it (built-in libmpv player only). */
     val partyTarget: cloudstream.desktop.app.party.PartyTarget? = (h.player as? cloudstream.desktop.player.LibMpvPlayer)?.let { m ->
@@ -205,7 +205,7 @@ private class PlayerSession(
                 if (partyGuest) party.requestEpisode(dm, next) else { c.back(); c.playEpisode(dm, next) }
             }
         }
-        ui.onSkip = { ui.skip?.let { seg -> skipped += seg.kind; ui.skip = null; if (party.isActive) party.seek(seg.endMs) else h.player.seek(seg.endMs) } }
+        ui.onSkip = { ui.skip?.let { seg -> skipped += seg.kind; ui.skip = null; if (party.inSync) party.seek(seg.endMs) else h.player.seek(seg.endMs) } }
         ui.onCancelAutoNext = { autoNextCancelled = true; ui.autoNextIn = null }
         val prev = dm.visibleEpisodes().let { l -> l.indexOfFirst { it.data == req.episode.data }.takeIf { it > 0 }?.let { l[it - 1] } }
         ui.hasPrev = prev != null
@@ -215,34 +215,37 @@ private class PlayerSession(
         // mpv's own pause flag ("playing" reads false while buffering, so it must not decide).
         // In a watch party every play / pause / seek goes through the room (the host applies it for everyone).
         ui.onPlayPause = {
-            if (party.isActive && partyTarget != null) party.togglePlay()
+            if (party.inSync && partyTarget != null) party.togglePlay()
             else mpv?.togglePause() ?: run { if (h.player.state.value.playing) h.player.pause() else h.player.play() }
         }
-        ui.ownsPlayback = { party.session?.ui?.value?.let { it.canControl(it.selfId) } ?: true }
-        ui.onSeek = { if (party.isActive && partyTarget != null) party.seek(it) else h.player.seek(it.coerceAtLeast(0)) }
+        ui.ownsPlayback = { !party.inSync || party.session?.ui?.value?.let { it.canControl(it.selfId) } ?: true }
+        ui.onSeek = { if (party.inSync && partyTarget != null) party.seek(it) else h.player.seek(it.coerceAtLeast(0)) }
         ui.onSeekBy = { d ->
-            if (party.isActive && partyTarget != null) party.seekBy(d)
+            if (party.inSync && partyTarget != null) party.seekBy(d)
             else mpv?.seekBy(d) ?: h.player.seek((h.player.state.value.positionMs + d).coerceAtLeast(0))
         }
         // The speed the user sets is kept (next episode, restarts); hold-for-2x is temporary and never saved.
         // In a watch party speed is room state: the host sets it for everyone (not saved as the user's own speed).
         ui.onSpeed = {
             when {
-                !party.isActive -> { ui.speed = it; dp?.setSpeed(it); settings.setPlaybackSpeed(it) }
+                !party.inSync -> { ui.speed = it; dp?.setSpeed(it); settings.setPlaybackSpeed(it) }
                 partyGuest -> c.services.toast("Only the host can change the speed")
                 else -> { ui.speed = it; party.changeSpeed(it) }
             }
         }
         // Party host: the hold speeds up the whole room (room speed, back to the set speed on release).
+        // Remembered here: the room applying the hold overwrites ui.speed with it.
+        var beforeHold = 1.0
         ui.onHoldSpeed = { s ->
             when {
-                !party.isActive -> dp?.setSpeed(s ?: ui.speed)
+                !party.inSync -> dp?.setSpeed(s ?: ui.speed)
                 partyGuest -> if (s != null) c.services.toast("Only the host can speed up the party")
-                else -> party.changeSpeed(s ?: ui.speed)
+                s != null -> { beforeHold = ui.speed; party.changeSpeed(s) }
+                else -> { ui.speed = beforeHold; party.changeSpeed(beforeHold) }
             }
         }
         ui.holdAllowed = { !partyGuest }
-        ui.speed = if (party.isActive) 1.0 else settings.playbackSpeed.value
+        ui.speed = if (party.inSync) 1.0 else settings.playbackSpeed.value
         if (ui.speed != 1.0) dp?.setSpeed(ui.speed)
         ui.onParty = { ui.extraDialog = { PartyDialog(c, onDismiss = { ui.extraDialog = null }) } }
         ui.onQuit = { c.services.close(); kotlin.system.exitProcess(0) }
@@ -347,7 +350,7 @@ private class PlayerSession(
         val seg = segments.firstOrNull { st.positionMs in it && it.kind !in skipped }
         if (seg != null && seg.kind != cloudstream.desktop.app.SkipSegment.Kind.Credits && settings.autoSkipIntro.value && st.playing && !partyGuest) {
             skipped += seg.kind
-            if (party.isActive) party.seek(seg.endMs) else h.player.seek(seg.endMs)
+            if (party.inSync) party.seek(seg.endMs) else h.player.seek(seg.endMs)
             c.services.toast("Skipped ${seg.kind.name.lowercase()}")
             ui.skip = null
         } else {
@@ -472,7 +475,9 @@ private class PlayerSession(
             val age = System.currentTimeMillis() - t0
             // Watch party: a source mpv cannot seek in can never be kept in sync (every correction seek fails), so try
             // the next source; if there is none, keep this one and say so.
-            if (party.isActive && st.durationMs > 0 && mpv?.property("seekable") == "no") noSeek++ else noSeek = 0
+            // Off the UI thread: the read blocks while mpv is busy (seconds when the graphics driver hangs).
+            if (party.inSync && st.durationMs > 0 && withContext(Dispatchers.IO) { mpv?.property("seekable") } == "no") noSeek++ else noSeek = 0
+            if (gen != generation) continue // another source was opened meanwhile
             if (noSeek >= 4) {
                 val next = alternatives().firstOrNull { it.playable && it.url !in failed && it.url != current.url }
                 val label = current.name.ifBlank { current.source }
@@ -537,9 +542,14 @@ fun PlayerScreen(c: AppController, req: PlayRequest) {
     // Create the player off the UI thread (loads native libs).
     LaunchedEffect(req) {
         val log = cloudstream.desktop.app.AppLog.get("player")
+        var made: PlayerHandle? = null
         try {
-            handle = withContext(Dispatchers.IO) { c.services.players.create(settings.playerChoice.value) }
+            withContext(Dispatchers.IO) { made = c.services.players.create(settings.playerChoice.value) }
+            handle = made
             handle?.let { log.info("Player for \"${req.card.name}\": ${it.description} (real=${it.real}, embedded=${it.embeddable})") }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            made?.release() // left the screen while it was being created: nothing else knows about it
+            throw e
         } catch (t: Throwable) {
             log.log(java.util.logging.Level.WARNING, "Could not start the player", t)
             failure = "${t::class.simpleName}: ${t.message}"
@@ -560,7 +570,12 @@ fun PlayerScreen(c: AppController, req: PlayRequest) {
         }
     }
     // Leaving the player (not the null -> session switch above): stop looking for this episode's sources.
-    DisposableEffect(req) { onDispose { dm.cancelSources(req.episode) } }
+    DisposableEffect(req) {
+        onDispose {
+            dm.cancelSources(req.episode)
+            if (c.nav.current !is cloudstream.desktop.app.vm.Screen.Player) c.party.leftPlayer()
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when {

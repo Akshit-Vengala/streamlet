@@ -95,18 +95,18 @@ private fun NotInParty(c: AppController) {
     )
     var name by remember { mutableStateOf(c.party.defaultName()) }
     NameField(name) { name = it }
-    Button(onClick = { c.party.start(name) }, enabled = name.isNotBlank()) { Text("Start a watch party with this video") }
+    Button(onClick = { c.party.start(name) }, enabled = name.isNotBlank()) { Text("Create party and copy invite code") }
     Spacer(Modifier.height(4.dp))
-    JoinField(c, name, onJoined = {})
+    JoinField(c, name)
 }
 
 @Composable
-private fun JoinField(c: AppController, name: String, onJoined: () -> Unit) {
+private fun JoinField(c: AppController, name: String) {
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     fun go() {
         if (name.isBlank()) { error = "Enter your name first"; return }
-        if (c.party.join(code, name)) onJoined() else error = "That is not a watch party code (WP-XXXXX-XXXXX-XXXXX-XXXXX)"
+        if (!c.party.join(code, name)) error = "That is not a watch party code (WP-XXXXX-XXXXX-XXXXX-XXXXX)"
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
@@ -140,7 +140,7 @@ private fun InParty(c: AppController, info: PartyInfo) {
         color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (!ui.connected) Text("Connecting...", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (ui.detached) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("You are out of sync (paused just for you).", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+        Text("You are on your own: the room does not move you until you rejoin.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         OutlinedButton(onClick = { c.party.rejoin() }) { Text("Rejoin") }
     }
     if (ui.slow) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -155,7 +155,7 @@ private fun InParty(c: AppController, info: PartyInfo) {
             val state = when {
                 st == null -> ""
                 st.noSource -> "can't play this"
-                st.detached -> "paused for themselves"
+                st.detached -> "on their own"
                 st.buffering -> "buffering"
                 else -> "ready"
             }
@@ -193,38 +193,21 @@ private fun InParty(c: AppController, info: PartyInfo) {
     }
 }
 
-/** Top bar: "Watch party" (join) when not in one; the party's state with Open / Rejoin when in one. */
+/** Top bar: opens the party panel (create / join; when in one: invite code, members, chat, Rejoin, Leave). */
 @Composable
 fun PartyChip(c: AppController) {
     val info by c.party.active.collectAsStateCompat()
     var panel by remember { mutableStateOf(false) }
     val i = info
-    val label = if (i == null) "Join party" else {
+    val label = if (i == null) "Watch party" else {
         val ui by i.session.ui.collectAsStateCompat()
         "Party · ${ui.members.size}" + if (ui.detached) " · Rejoin" else ""
     }
     Box(
         Modifier.padding(end = 12.dp).clip(RoundedCornerShape(20.dp))
             .background(if (i != null) Accent.copy(0.85f) else Color.White.copy(0.08f))
-            .clickable { if (i != null && i.session.ui.value.detached) c.party.rejoin() else panel = true }
+            .clickable { panel = true }
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) { Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium) }
-    if (panel) {
-        if (i == null) AlertDialog(
-            onDismissRequest = { panel = false },
-            title = { Text("Join a watch party") },
-            text = {
-                Column(Modifier.width(480.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Paste the invite code a friend sent you. The video opens by itself once you are in.",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    var name by remember { mutableStateOf(c.party.defaultName()) }
-                    NameField(name) { name = it }
-                    JoinField(c, name, onJoined = { panel = false })
-                    Text("To start one, open a video and press \"Watch party\" in the player.",
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            confirmButton = { TextButton(onClick = { panel = false }) { Text("Close") } },
-        ) else PartyDialog(c) { panel = false }
-    }
+    if (panel) PartyDialog(c) { panel = false }
 }

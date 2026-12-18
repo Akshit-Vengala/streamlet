@@ -10,14 +10,12 @@ import cloudstream.desktop.app.vm.Screen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -53,8 +51,8 @@ data class PartyChatLine(val name: String, val text: String, val self: Boolean, 
 class PartyInfo(val code: String, val link: String, val session: PartySession, internal val scope: CoroutineScope)
 
 /**
- * App-wide watch party: at most one at a time; it survives screen changes (episode changes go back through the title
- * page). Owns the [PartySession], the public relay transport and the [PartyPlayer] adapter over whichever player
+ * App-wide watch party: at most one at a time. The room is independent of any video: it can start empty, and leaving
+ * the player only detaches this member ([leftPlayer]) so they can browse, switch profile or watch something else. Owns the [PartySession], the public relay transport and the [PartyPlayer] adapter over whichever player
  * screen is open ([register] / [unregister]).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -64,8 +62,6 @@ class PartyManager(private val c: AppController) {
     val active: StateFlow<PartyInfo?> = _active.asStateFlow()
     private val _chat = MutableStateFlow<List<PartyChatLine>>(emptyList())
     val chat: StateFlow<List<PartyChatLine>> = _chat.asStateFlow()
-    /** Top bar "Join" dialog. */
-    val joinDialog = MutableStateFlow(false)
 
     private val scope: CoroutineScope? get() = _active.value?.scope
     private val lock = Any()
@@ -73,15 +69,15 @@ class PartyManager(private val c: AppController) {
     /** Room media a target was opened FOR (it may describe the same episode differently, e.g. matched by number). */
     @Volatile private var targetRoomMedia: MediaRef? = null
     @Volatile private var pending: Pending? = null
-    @Volatile private var navigating = false
     @Volatile private var lastSpeed = 1.0
-    private var watchJob: Job? = null
 
     private data class Pending(val provider: String, val titleUrl: String, val episodeData: String, val media: MediaRef)
 
     val session: PartySession? get() = _active.value?.session
     val isActive: Boolean get() = _active.value != null
     val isGuest: Boolean get() = session?.ui?.value?.isHost == false
+    /** The open player follows the room. false = no party, an empty room, or watching / browsing on one's own. */
+    val inSync: Boolean get() = session?.ui?.value?.let { !it.detached && it.room.media != null } ?: false
 
     init {
         // Closing the app says goodbye, so the others do not wait for a timeout.
@@ -106,9 +102,11 @@ class PartyManager(private val c: AppController) {
         val key = PartyKey.random()
         val s = open(key, name) ?: return
         s.host(ControlMode.HostOnly)
+        // A video still loading is the room's video too (the session only sees loaded ones).
+        synchronized(lock) { target?.takeIf { !it.loaded() } }?.let { s.changeEpisode(it.intended) }
         _chat.value = listOf(PartyChatLine("", "Watch party started. Share the code: ${key.code}", self = false, system = true))
-        copyToClipboard(key.code)
-        c.services.toast("Watch party started - invite code copied:\n${key.code}")
+        val copied = copyToClipboard(key.code).isSuccess // another program can be holding the clipboard
+        c.services.toast("Watch party started - invite code" + (if (copied) " copied" else "") + ":\n${key.code}")
     }
 
     /** false = not a valid code. */
@@ -126,7 +124,6 @@ class PartyManager(private val c: AppController) {
     fun leave(endForAll: Boolean = false) {
         val info = _active.value ?: return
         _active.value = null
-        watchJob?.cancel()
         targetRoomMedia = null; pending = null
         c.services.scope.launch { shutdown(info, endForAll) }
     }
@@ -149,7 +146,6 @@ class PartyManager(private val c: AppController) {
         sc.launch { s.events.collect { onEvent(it) } }
         var wasConnected = false
         sc.launch { s.ui.collect { u -> if (u.connected && !wasConnected) { wasConnected = true; system(if (u.isHost) "You are the host" else "Joined the watch party") } } }
-        watchJob = c.services.scope.launch { watchLeavingThePlayer() }
         log.info("Watch party $key opened")
         return s
     }
@@ -206,21 +202,32 @@ class PartyManager(private val c: AppController) {
 
     // ---- player screens --------------------------------------------------------------------------------------
 
-    /** A player screen opened. In a party: tie it to the room (or make it the room's new episode). */
+    /**
+     * A player screen opened. In a party: tie it to the room, make it the room's new video (the host, or a member who
+     * may control), or leave the member to watch it on their own.
+     */
     fun register(t: PartyTarget) {
         val p = pending
         val forRoom = p != null && p.provider == t.intended.apiName && p.titleUrl == t.intended.titleUrl && p.episodeData == t.intended.episodeKey
         synchronized(lock) { target = t; targetRoomMedia = if (forRoom) p!!.media else null }
+        if (!forRoom) pending = null // opened by hand: going back to the room's earlier episode is by hand too
         val s = session ?: return
         scope?.launch {
-            t.setSpeed(lastSpeed) // speed is room state; the screen applied the user's own speed
-            val room = s.ui.value.room.media
+            val ui = s.ui.value
+            if (!ui.connected) return@launch // still joining: the room's video opens once in
             val mine = targetRoomMedia ?: t.intended
+            val ofRoom = mine.sameAs(ui.room.media) || (forRoom && !ui.detached)
+            // Speed is room state; the screen applied the user's own speed.
+            if (ofRoom || ui.canControl(ui.selfId)) t.setSpeed(lastSpeed)
             when {
-                room != null && mine.sameAs(room) -> if (s.ui.value.detached) s.rejoin()
-                forRoom -> {}
-                // Opened by hand: that is the room's next episode (a guest's becomes a request to the host).
-                else -> { if (s.ui.value.detached) s.rejoin(); s.changeEpisode(t.intended) }
+                ofRoom -> if (ui.detached) s.rejoin()
+                ui.isHost -> s.changeEpisode(t.intended)
+                else -> {
+                    // On their own until the host's answer (if they may control) makes this the room's video.
+                    s.detach(pause = false)
+                    if (ui.canControl(ui.selfId)) s.changeEpisode(t.intended)
+                    else c.services.toast("Watching on your own - the party goes on, rejoin any time")
+                }
             }
         }
     }
@@ -228,16 +235,15 @@ class PartyManager(private val c: AppController) {
     /** The player screen is going away: after this returns the party never touches that player again. */
     fun unregister(t: PartyTarget) { synchronized(lock) { if (target === t) { target = null; targetRoomMedia = null } } }
 
-    /** Leaving the player (not for another episode) = "pause just for me" until Rejoin. */
-    private suspend fun watchLeavingThePlayer() {
-        c.nav.stack.collectLatest { st ->
-            if (st.last() is Screen.Player) return@collectLatest
-            delay(2000)
-            val s = session ?: return@collectLatest
-            if (navigating || c.nav.current is Screen.Player || s.ui.value.detached || !s.ui.value.connected) return@collectLatest
-            s.detach()
-            c.services.toast("Still in the watch party - Rejoin from the top bar")
-        }
+    /**
+     * The user left the player for another screen (not for another episode): out of sync until Rejoin, at once, so the
+     * room's next heartbeat does not bring the video back.
+     */
+    fun leftPlayer() {
+        val s = session ?: return
+        if (!inSync || !s.ui.value.connected) return // an empty room: nothing to leave, its first video still opens
+        s.detach()
+        c.services.toast("Still in the watch party - rejoin from the top bar")
     }
 
     fun rejoin() { session?.rejoin() }
@@ -267,25 +273,22 @@ class PartyManager(private val c: AppController) {
         val open = synchronized(lock) { target }
         if (open != null && (targetRoomMedia ?: open.intended).sameAs(media)) return awaitLoaded(media, sameScreen = open)
         if (c.providerByName(media.apiName) == null) return false
-        navigating = true
-        try {
-            val card = MediaCard(media.apiName, media.titleName, media.titleUrl, media.posterUrl)
-            val vm = onUi { c.detailsVm(card) }
-            val st = withTimeoutOrNull(60_000) { vm.state.first { it.load !is DetailsLoad.Loading } } ?: return false
-            val d = (st.load as? DetailsLoad.Loaded)?.details ?: return false
-            val ep = d.episodes.firstOrNull { it.data == media.episodeKey }
-                ?: d.episodes.firstOrNull { media.episode != null && it.season == media.season && it.episode == media.episode }
-                ?: d.episodes.takeIf { d.isMovie || it.size == 1 }?.firstOrNull()
-                ?: return false
-            pending = Pending(card.provider, card.url, ep.data, media)
-            onUi {
-                if (c.nav.current is Screen.Player) c.back()
-                val onTitle = (c.nav.current as? Screen.Details)?.card?.let { it.url == card.url && it.provider == card.provider } == true
-                if (!onTitle) c.openDetails(card)
-                c.playEpisode(vm, ep)
-            }
-            return awaitLoaded(media, sameScreen = null)
-        } finally { navigating = false }
+        val card = MediaCard(media.apiName, media.titleName, media.titleUrl, media.posterUrl)
+        val vm = onUi { c.detailsVm(card) }
+        val st = withTimeoutOrNull(60_000) { vm.state.first { it.load !is DetailsLoad.Loading } } ?: return false
+        val d = (st.load as? DetailsLoad.Loaded)?.details ?: return false
+        val ep = d.episodes.firstOrNull { it.data == media.episodeKey }
+            ?: d.episodes.firstOrNull { media.episode != null && it.season == media.season && it.episode == media.episode }
+            ?: d.episodes.takeIf { d.isMovie || it.size == 1 }?.firstOrNull()
+            ?: return false
+        pending = Pending(card.provider, card.url, ep.data, media)
+        onUi {
+            if (c.nav.current is Screen.Player) c.back()
+            val onTitle = (c.nav.current as? Screen.Details)?.card?.let { it.url == card.url && it.provider == card.provider } == true
+            if (!onTitle) c.openDetails(card)
+            c.playEpisode(vm, ep)
+        }
+        return awaitLoaded(media, sameScreen = null)
     }
 
     private suspend fun awaitLoaded(media: MediaRef, sameScreen: PartyTarget?): Boolean = withTimeoutOrNull(150_000) {
@@ -301,7 +304,7 @@ class PartyManager(private val c: AppController) {
     } ?: false
 
     private suspend fun <T> onUi(block: () -> T): T = suspendCancellableCoroutine { cont ->
-        SwingUtilities.invokeLater { cont.resume(block()) }
+        SwingUtilities.invokeLater { if (cont.isActive) cont.resume(block()) } // cancelled (user left): do not navigate
     }
 
     companion object {

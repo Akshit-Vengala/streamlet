@@ -100,7 +100,7 @@ class MpvFrameRenderer(private val api: MpvApi, mpv: Pointer) {
     fun release() {
         running = false
         thread.interrupt()
-        runCatching { thread.join(1000) }
+        thread.join() // never free the context under a render call still running
         api.mpv_render_context_free(ctx)
     }
 

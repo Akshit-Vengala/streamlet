@@ -249,7 +249,11 @@ class PartySession(
     private fun act(a: Action, pos: Long? = null, media: MediaRef? = null) = launchSafe {
         if (left) return@launchSafe
         when {
-            st.isHost -> applyAction(a, pos, media, selfId)
+            st.isHost -> {
+                // What a browsing host opens is the room's next video; never back to the old one first.
+                if (a == Action.Episode && st.detached) attach()
+                applyAction(a, pos, media, selfId)
+            }
             st.canControl(selfId) -> {
                 // Feels instant; the host's next state confirms (or corrects) it.
                 if (!st.detached && a != Action.Episode) {
@@ -274,16 +278,26 @@ class PartySession(
         }
     }
 
-    /** Pause just for me (leave the shared timeline until [rejoin]); the room does not wait for detached members. */
-    fun detach() = launchSafe {
+    /**
+     * Pause just for me (leave the shared timeline until [rejoin]); the room does not wait for detached members, and
+     * nothing the room does touches the local player. [pause] = false: the player already shows something else.
+     */
+    fun detach(pause: Boolean = true) = launchSafe {
         _ui.update { it.copy(detached = true) }
-        player.pause(); forceStatus = true
+        openJob?.cancel(); opening = null // or the room's video would still open over whatever comes next
+        if (pause) player.pause()
+        forceStatus = true
     }
 
     fun rejoin() = launchSafe {
-        _ui.update { it.copy(detached = false, slow = false) }
-        drift.reset(); forceStatus = true
+        attach()
         applyRoom(st.room, explicit = true)
+    }
+
+    private fun attach() {
+        _ui.update { it.copy(detached = false, slow = false) }
+        speedSet = null // the local player may have been at its own speed meanwhile
+        drift.reset(); forceStatus = true
     }
 
     /** Give up on being "slow": jump to the room's position and chase it again. */
@@ -428,6 +442,7 @@ class PartySession(
         if (s.waiting) forceStatus = true
         if (speedChanged) _events.emit(PartyEvent.Toast("${nameOf(st.hostId)} set the speed to ${fmtSpeed(s.speed)}x"))
         if (explicit && m.by != null && m.by != selfId && m.action != null) _events.emit(PartyEvent.Toast(describe(m.by, m.action, s)))
+        if (st.detached && m.by == selfId && m.action == Action.Episode) attach() // the host took this member's video
         applyRoom(s, explicit)
     }
 
@@ -463,10 +478,11 @@ class PartySession(
             Action.Play -> r.copy(playing = true, positionMs = cur, atHostMs = startAt(t), waiting = false)
             Action.Pause -> r.copy(playing = false, positionMs = cur, atHostMs = t, waiting = false)
             Action.Seek -> r.copy(positionMs = pos ?: cur, atHostMs = t)
-            Action.Episode -> r.copy(media = media ?: return, positionMs = pos ?: 0, atHostMs = t)
+            Action.Episode -> r.copy(media = media ?: return, positionMs = pos ?: 0, atHostMs = t, playing = true, waiting = false)
         }
         val intendsToPlay = next.playing || (next.waiting && a != Action.Pause)
-        if (config.waitForEveryone && intendsToPlay && (a == Action.Seek || a == Action.Episode) && st.members.size > 1) {
+        // A new video waits even for a host alone, or the timeline would run on while the file is still opening.
+        if (config.waitForEveryone && intendsToPlay && (a == Action.Episode || (a == Action.Seek && st.members.size > 1))) {
             next = next.copy(playing = false, waiting = true); waitStartedAt = t
         }
         setRoom(next, by, a)
@@ -524,7 +540,8 @@ class PartySession(
         } else if (r.waiting) {
             val notReady = active.filter { (_, s) -> !(s.at >= waitStartedAt && isReady(s.buffering, s.aheadMs)) }
             val timedOut = t - waitStartedAt >= config.waitCapMs
-            if (notReady.isEmpty() || timedOut) {
+            // Never before the host's own video is open: the timeline is the host's.
+            if (opening == null && (notReady.isEmpty() || timedOut)) {
                 setRoom(r.copy(playing = true, waiting = false, atHostMs = startAt(t)))
                 if (notReady.isNotEmpty()) {
                     gaveUpOn += notReady.map { it.first.id } // or the room would pause for them again right away
@@ -583,9 +600,10 @@ class PartySession(
     /** Bring the local player to [s]: media, play/pause, position on explicit changes. */
     private fun applyRoom(s: RoomState, explicit: Boolean) {
         if (st.detached || left) return
-        val media = s.media
-        if (media != null && !media.sameAs(player.currentMedia())) {
+        val media = s.media ?: return // a room without a video yet: nothing to follow
+        if (!media.sameAs(player.currentMedia())) {
             if (!media.sameAs(opening)) {
+                openJob?.cancel()
                 opening = media
                 openJob = launchSafe {
                     val ok = try { player.open(media) } catch (e: CancellationException) { throw e } catch (e: Exception) { log("party: open failed: $e"); false }
@@ -629,7 +647,7 @@ class PartySession(
         val r = st.room
         if (!clock.synced || holding()) return
         if (holdPending) { holdPending = false; drift.reset(); applyRoom(r, explicit = true); return } // never answered: back to the room
-        if (st.detached || opening != null || r.media?.sameAs(player.currentMedia()) == false) return
+        if (st.detached || opening != null || r.media?.sameAs(player.currentMedia()) != true) return
         if (!r.playing) { setSpeed(r.speed); return }
         if (r.startsLaterThan(t + clock.offsetMs)) return // scheduled start pending
         if (!player.isPlaying()) player.play()
