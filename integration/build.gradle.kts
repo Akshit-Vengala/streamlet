@@ -15,7 +15,7 @@ dependencies {
 
 application {
     mainClass.set("cloudstream.desktop.integration.IntegrationSmokeKt")
-    applicationDefaultJvmArgs = listOf("-Xmx3g")
+    applicationDefaultJvmArgs = listOf("-Xmx4g")
 }
 
 // libmpv software-render check (no window).  ./gradlew :integration:renderSmoke -Psrc=<file|url> -Pout=<dir>
@@ -34,7 +34,7 @@ tasks.register<JavaExec>("probe") {
     group = "verification"
     mainClass.set("cloudstream.desktop.integration.LoadProbeKt")
     classpath = sourceSets["main"].runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED")
+    jvmArgs("-Xmx4g", "--enable-native-access=ALL-UNNAMED")
     doFirst {
         args = listOf(project.property("cs3") as String, project.property("work") as String, project.property("query") as String,
             (project.findProperty("hits") as String?) ?: "3")
@@ -55,7 +55,7 @@ tasks.register<JavaExec>("linkProbe") {
     group = "verification"
     mainClass.set("cloudstream.desktop.integration.LinkProbeKt")
     classpath = sourceSets["main"].runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED")
+    jvmArgs("-Xmx4g", "--enable-native-access=ALL-UNNAMED")
     doFirst {
         val a = mutableListOf(project.property("cs3") as String, project.property("work") as String, project.property("query") as String, project.property("filter") as String)
         project.findProperty("index")?.let { a += listOf("--index", it as String) }
@@ -70,7 +70,7 @@ tasks.register<JavaExec>("play") {
     group = "verification"
     mainClass.set("cloudstream.desktop.integration.PlaySmokeKt")
     classpath = sourceSets["main"].runtimeClasspath
-    jvmArgs("-Xmx3g", "--enable-native-access=ALL-UNNAMED")
+    jvmArgs("-Xmx4g", "--enable-native-access=ALL-UNNAMED")
     doFirst {
         project.findProperty("mpvLog")?.let { systemProperty("cloudstream.mpv.log", it as String) }
         val a = mutableListOf(project.property("cs3") as String, project.property("work") as String, project.property("query") as String)

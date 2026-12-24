@@ -108,6 +108,8 @@ object JcefRuntime {
         // Disk: no auto-downloaded Chromium components (DRM, text-to-speech, suggestion models: ~120 MB this browser
         // never uses; DiskCleanup removes old copies), and a 32 MB HTTP cache instead of Chromium's default of up to GBs.
         builder.addJcefArgs("--disable-component-update", "--disk-cache-size=33554432")
+        // Pages are only opened to find links, out of sight: one that autoplays must never be heard over the player.
+        builder.addJcefArgs("--mute-audio")
         // Diagnostics: extra Chromium switches, e.g. -Dcloudstream.jcef.args="--disable-gpu".
         System.getProperty("cloudstream.jcef.args")?.split(' ')?.filter { it.isNotBlank() }?.let { extra ->
             if (extra.isNotEmpty()) builder.addJcefArgs(*extra.toTypedArray())

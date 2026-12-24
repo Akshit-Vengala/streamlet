@@ -175,7 +175,7 @@ class PartySessionTest {
 
         host.session.seek(600_000); wait(1000)
         assertNear(600_000, guest.player.positionMs(), 50, "followed the seek")
-        assertTrue(guest.events.any { it is PartyEvent.Toast && "jumped to 10:00" in it.text })
+        assertTrue(guest.events.any { it is PartyEvent.Toast && it.quiet && "jumped to 10:00" in it.text })
     }
 
     @Test fun `host sets the speed for everyone without moving the timeline`() = runTest {
@@ -190,7 +190,7 @@ class PartySessionTest {
         assertEquals(1.5, guest.ui.room.speed)
         // 400 ms at 1x (until the debounce fires), then 700 ms at 1.5x.
         assertNear(before + 400 + 1050, host.ui.room.positionAt(testScheduler.currentTime), 100, "rebased, no jump")
-        assertEquals(1, guest.events.count { it is PartyEvent.Toast && "speed to 1.5x" in it.text })
+        assertTrue(guest.events.none { it is PartyEvent.Toast && "speed" in it.text }, "speed changes are only logged")
         wait(10_000)
         assertNear(host.player.positionMs(), guest.player.positionMs(), 300, "in sync at 1.5x")
         guest.session.changeSpeed(3.0); wait(1000)
@@ -223,6 +223,34 @@ class PartySessionTest {
         val after = g2.events.drop(before)
         assertEquals(1, after.count { it == PartyEvent.Ended }, "one Ended")
         assertTrue(after.none { it is PartyEvent.Toast && "now the host" in it.text }, "no election after End: $after")
+    }
+
+    @Test fun `the host role can be passed on and back while playing, with different clocks`() = runTest {
+        val host = peer("host", media = media("1"))
+        val g1 = peer("g1", skewMs = 3_600_000); val g2 = peer("g2", skewMs = 50_000)
+        host.session.host(ControlMode.HostOnly, speed = 1.25); runCurrent(); g1.session.join(); g2.session.join(); wait(3000)
+        host.session.play(); wait(5000)
+        g1.session.makeHost("g1"); wait(500)
+        assertEquals("host", host.ui.hostId, "a guest cannot take the role")
+
+        fun inSync(what: String) {
+            for (p in listOf(host, g1, g2)) { assertTrue(p.player.playing, "$what: playing"); assertNear(host.player.positionMs(), p.player.positionMs(), 300, what) }
+        }
+        val before = host.player.positionMs()
+        host.session.makeHost("g1"); wait(6000)
+        for (p in listOf(host, g1, g2)) assertEquals("g1", p.ui.hostId)
+        assertTrue(host.events.any { it is PartyEvent.Toast && it.text == "g1 is now the host" })
+        assertNear(before + 7500, host.player.positionMs(), 500, "playback just went on, same speed")
+        inSync("after the hand-over")
+
+        host.session.pause(); wait(1000)
+        assertTrue(g1.player.playing, "the old host no longer controls")
+        g1.session.pause(); wait(1000)
+        for (p in listOf(host, g1, g2)) assertFalse(p.player.playing)
+        g1.session.play(); wait(1000)
+        g1.session.makeHost("host"); wait(6000)
+        for (p in listOf(host, g1, g2)) assertEquals("host", p.ui.hostId)
+        inSync("and back")
     }
 
     @Test fun `any member can control by default, host only turns it into a nudge`() = runTest {
@@ -421,6 +449,35 @@ class PartySessionTest {
         host.session.changeEpisode(media("1")); wait(42_000)
         assertTrue(host.player.playing)
         assertTrue(host.player.positionMs() < 3000, "did not skip the time it took to open")
+    }
+
+    @Test fun `a party starts at the host's remembered speed and keeps it for the next episode`() = runTest {
+        val host = peer("host", media = media("1"))
+        val guest = peer("guest")
+        host.session.host(ControlMode.HostOnly, speed = 1.25); runCurrent(); guest.session.join(); wait(3000)
+        host.session.play(); wait(5000)
+        assertEquals(1.25, host.player.curSpeed)
+        assertEquals(1.25, guest.ui.room.speed)
+        host.session.changeEpisode(media("2")); wait(8000)
+        assertEquals(1.25, host.ui.room.speed)
+        assertNear(host.player.positionMs(), guest.player.positionMs(), 300, "in sync at that speed")
+    }
+
+    @Test fun `the host's source reaches guests without reopening or moving anything`() = runTest {
+        val host = peer("host", media = media("1").copy(sourceName = null))
+        val guest = peer("guest")
+        host.session.host(ControlMode.HostOnly); runCurrent(); guest.session.join(); wait(3000)
+        host.session.play(); wait(3000)
+        val opened = guest.player.opened.size; val seeks = guest.player.seeks; val seq = host.ui.room.seq
+        host.session.setSource(media("other").copy(sourceName = "X")); wait(1000)
+        assertNull(guest.ui.room.media?.sourceName, "not what the room plays")
+        guest.session.setSource(media("1").copy(sourceName = "G")); wait(1000)
+        assertNull(host.ui.room.media?.sourceName, "only the host's counts")
+        host.session.setSource(media("1").copy(sourceName = "Server B")); wait(1000)
+        assertEquals("Server B", guest.ui.room.media?.sourceName)
+        assertEquals(listOf(opened, seeks), listOf(guest.player.opened.size, guest.player.seeks))
+        assertEquals(seq, host.ui.room.seq)
+        assertTrue(guest.player.playing)
     }
 
     @Test fun `a guest that cannot open the episode is told and not waited for`() = runTest {

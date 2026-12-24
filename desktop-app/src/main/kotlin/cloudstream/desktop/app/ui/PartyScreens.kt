@@ -134,7 +134,7 @@ private fun InParty(c: AppController, info: PartyInfo) {
         Text("Let everyone play, pause and seek", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         androidx.compose.material3.Switch(
             checked = ui.mode == ControlMode.Everyone,
-            onCheckedChange = { info.session.setMode(if (it) ControlMode.Everyone else ControlMode.HostOnly) },
+            onCheckedChange = { c.party.setEveryoneControls(it) },
         )
     } else if (!ui.canControl(ui.selfId)) Text("The host controls playback.", style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -162,6 +162,7 @@ private fun InParty(c: AppController, info: PartyInfo) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text((if (m.id == ui.hostId) "★ " else "• ") + m.name + if (m.id == ui.selfId) " (you)" else "", modifier = Modifier.weight(1f))
                 Text(state, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (ui.isHost && m.id != ui.selfId) TextButton(onClick = { info.session.makeHost(m.id) }) { Text("Make host") }
             }
         }
     }

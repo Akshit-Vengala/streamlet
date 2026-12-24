@@ -55,7 +55,7 @@ fun main(args: Array<String>) {
               --parallel N            concurrent child JVMs (default 2)
               --stage-timeout SEC     per stage (default 45; loadLinks gets 2x)
               --plugin-timeout SEC    hard wall clock per plugin incl. conversion (default 600)
-              --heap 4g               child -Xmx (big extensions need >= 3g to convert)
+              --heap 4g               child -Xmx (big extensions need 4g to convert)
               --work DIR              downloads/jars/run dirs (default tools/compat-harness/build/work)
               --out DIR               report dir (default reports)
               --known-broken FILE     JSON {"Name": "why"} (default tools/compat-harness/known-broken.json)

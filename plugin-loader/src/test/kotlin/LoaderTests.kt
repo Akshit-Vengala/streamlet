@@ -93,6 +93,22 @@ class ConverterCacheTest {
         dir.deleteRecursively()
     }
 
+    /** The installed file is replaced only once the new version is converted: a failed or cut-off update changes nothing. */
+    @Test fun brokenUpdateLeavesTheInstalledVersion() = runBlocking {
+        val dir = Files.createTempDirectory("cs-test").toFile()
+        val cs3 = File(dir, "r/A.cs3").apply { parentFile.mkdirs(); writeText("installed") }
+        File(dir, "state.json").writeText("""{"repos":[{"url":"https://x/repo.json","name":"R","pluginListUrls":["https://x/plugins.json"]}],
+            "installed":[{"info":{"internalName":"A","name":"A","version":1,"url":"https://x/A.cs3","repoUrl":"https://x/repo.json","status":1},
+            "cs3Path":${json.writeValueAsString(cs3.absolutePath)},"jarPath":"a.jar","sha256":"x"}]}""")
+        val list = """[{"internalName":"A","name":"A","version":2,"url":"https://x/A.cs3","status":1,"apiVersion":1}]"""
+        val repo = DesktopPluginRepository(dir, FakeHttp(mapOf("https://x/plugins.json" to list.toByteArray(), "https://x/A.cs3" to "junk".toByteArray())))
+        assertFails { repo.update("A") }
+        assertEquals("installed", cs3.readText())
+        assertEquals(1, repo.installed().single().info.version)
+        assertTrue(dir.walk().none { it.name.endsWith(".tmp") }, "no download left behind")
+        dir.deleteRecursively()
+    }
+
     @Test fun foreignComposeStableReadsBecomeZero() {
         fun getStatic(owner: String) = org.objectweb.asm.tree.FieldInsnNode(org.objectweb.asm.Opcodes.GETSTATIC, owner, "\$stable", "I")
         val m = org.objectweb.asm.tree.MethodNode(0, "m", "()V", null, null).apply {

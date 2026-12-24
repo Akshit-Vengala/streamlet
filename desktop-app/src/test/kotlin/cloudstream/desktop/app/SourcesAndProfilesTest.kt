@@ -11,6 +11,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SourceOrderTest {
@@ -62,6 +63,25 @@ class SourceOrderTest {
         assertEquals(1.35, AppSettings(kv).playbackSpeed.value)
         AppSettings(kv).setPlaybackSpeed(9.0)
         assertEquals(4.0, AppSettings(kv).playbackSpeed.value)
+    }
+
+    @Test fun `volume and picture size survive restarts, a party has its own`() {
+        val kv = InMemoryKeyValueStore()
+        assertNull(AppSettings(kv).playerVolume(false))
+        AppSettings(kv).apply { setPlayerVolume(60, party = false); setPlayerVolume(110, party = true); setResizeMode(1, party = true); partySpeed = 1.5; partyEveryoneControls = true }
+        val r = AppSettings(kv)
+        assertEquals(listOf(60, 110), listOf(r.playerVolume(false), r.playerVolume(true)))
+        assertEquals(listOf(null, 1), listOf(r.resizeMode(false), r.resizeMode(true)))
+        assertEquals(1.5, r.partySpeed); assertTrue(r.partyEveryoneControls)
+        assertEquals(1.0, r.playbackSpeed.value, "the user's own speed is untouched")
+    }
+
+    @Test fun `the party's source is found again in the next episode, else the closest, else none`() {
+        val choice = SourceChoice.of(l("B", 1080), emptyList())
+        val usable = { x: cloudstream.desktop.app.domain.SourceLink -> x.playable }
+        assertEquals("B 1080", choice.match(listOf(l("A", 1080), l("B", 720), l("B", 1080)), 1080, usable)?.name)
+        assertEquals("B 720", choice.match(listOf(l("A", 1080), l("B", 720)), 1080, usable)?.name)
+        assertNull(choice.match(listOf(l("A", 1080), l("B", 1080, playable = false)), 1080, usable), "the usual order decides")
     }
 
     @Test fun `moveSource ranks unranked names and reorders`() {
@@ -152,5 +172,16 @@ class ProfilesTest {
         c.switchProfile(Profiles.DEFAULT_ID)
         assertFalse(s.settings.searchIncludes(names[0]))
         s.close()
+    }
+
+    @Test fun `graphics card stays on the dedicated one unless changed`() {
+        val dir = java.nio.file.Files.createTempDirectory("gpu").toFile()
+        try {
+            assertEquals(GraphicsCard.Dedicated, GraphicsCard.read(dir))
+            GraphicsCard.write(dir, GraphicsCard.BuiltIn)
+            assertEquals(GraphicsCard.BuiltIn, GraphicsCard.read(dir))
+            java.io.File(dir, "graphics-card.txt").writeText("junk")
+            assertEquals(GraphicsCard.Dedicated, GraphicsCard.read(dir))
+        } finally { dir.deleteRecursively() }
     }
 }

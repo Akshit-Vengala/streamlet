@@ -159,6 +159,8 @@ class PlayerUi {
     var onHoldSpeed: (Double?) -> Unit = {}
     /** True while a hold-for-2x is active (shown as a badge). */
     var holding by mutableStateOf(false)
+    /** Small message at the top that goes away by itself (watch party: someone paused, jumped, ...). */
+    var hint by mutableStateOf<String?>(null)
     /** false = the hold changes nothing here (watch party guest: the host's hold speeds up everyone): no badge. */
     var holdAllowed: () -> Boolean = { true }
     var onQuit: () -> Unit = {}
@@ -350,6 +352,7 @@ fun PlayerControls(ui: PlayerUi, toasts: Flow<String>) {
     LaunchedEffect(visible, lastActivity, sheetOpen, ui.state.playing) {
         if (visible && !sheetOpen && ui.state.playing) { delay(1500); visible = false }
     }
+    LaunchedEffect(ui.hint) { if (ui.hint != null) { delay(1500); ui.hint = null } }
     LaunchedEffect(flash) { if (flash != null) { delay(1200); flash = null } }
     val alpha by animateFloatAsState(if (visible || sheetOpen) 1f else 0f, tween(300))
     val hideCursor = !visible && !sheetOpen
@@ -500,6 +503,10 @@ fun PlayerControls(ui: PlayerUi, toasts: Flow<String>) {
             Text("2x  ▶▶", Modifier.align(Alignment.TopCenter).padding(top = 24.dp).clip(RoundedCornerShape(20.dp))
                 .background(Color.Black.copy(0.65f)).padding(horizontal = 16.dp, vertical = 6.dp),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        } else ui.hint?.let {
+            Text(it, Modifier.align(Alignment.TopCenter).padding(top = 24.dp).clip(RoundedCornerShape(20.dp))
+                .background(Color.Black.copy(0.45f)).padding(horizontal = 12.dp, vertical = 4.dp),
+                color = Color.White.copy(0.8f), fontSize = 12.sp, maxLines = 1)
         }
 
         when (dialog) {

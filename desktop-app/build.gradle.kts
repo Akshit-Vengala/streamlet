@@ -54,7 +54,7 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
 sourceSets["main"].resources.srcDir(generateBuildInfo)
 
 val appJvmArgs = listOf(
-    "-Xmx3g", // plugin conversion (dex2jar) of big plugins needs ~3 GB
+    "-Xmx4g", // plugin conversion (dex2jar) of the biggest plugins (~7 MB of dex) needs just over 3 GB
     "--enable-native-access=ALL-UNNAMED", // JNA / skiko / JCEF
     "-Dfile.encoding=UTF-8",
 )

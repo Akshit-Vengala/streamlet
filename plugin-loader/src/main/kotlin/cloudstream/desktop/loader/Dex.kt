@@ -36,11 +36,11 @@ fun readCs3Manifest(cs3: File): Cs3Manifest = ZipFile(cs3).use { z ->
 class PluginConverter(
     private val cacheDir: File,
     /**
-     * dex2jar needs ~3 GB of heap for large plugins (~2 MB of dex). When this JVM's max heap is below
+     * dex2jar needs just over 3 GB of heap for the largest plugins (~7 MB of dex). When this JVM's max heap is below
      * [inProcessMinHeapBytes] the conversion runs in a child JVM with -Xmx[childXmx] instead.
      */
-    private val inProcessMinHeapBytes: Long = 3L shl 30,
-    private val childXmx: String = "3g",
+    private val inProcessMinHeapBytes: Long = 4L shl 30,
+    private val childXmx: String = "4g",
 ) {
     /** Methods dex2jar failed to translate (class -> reason); kept for diagnostics. */
     val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()

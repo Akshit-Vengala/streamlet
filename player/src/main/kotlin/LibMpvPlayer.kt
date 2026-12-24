@@ -220,7 +220,20 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
             bufferPercent = if (buffering) prop("cache-buffering-state")?.toIntOrNull()?.coerceIn(0, 100) else null,
             ended = ended && dur > 0,
         )
+        if (!audioLogged && currentStarted && coreIdle.not() && pos > 1) { audioLogged = true; log.info("Audio: ${audioState()}") }
         logPlaybackHealth(cache, paused || idle || ended, pos)
+    }
+
+    @Volatile private var audioLogged = false
+    /** For "there is no sound" reports: tells a source without audio from a muted player or a wrong / failed output. */
+    private fun audioState(): String {
+        val tracks = tracks("audio")
+        if (tracks.isEmpty()) return "the source has no audio track"
+        val t = tracks.firstOrNull { it.selected }
+        return "track ${t?.let { "${it.id} (${it.lang ?: it.title ?: "?"})" } ?: "none selected"} of ${tracks.size}, " +
+            "${prop("audio-codec-name") ?: "not decoded"} ${prop("audio-params/channel-count") ?: "?"} ch, " +
+            "output ${prop("current-ao") ?: "none"} / ${prop("audio-device") ?: "?"}, " +
+            "volume ${prop("volume")?.toDoubleOrNull()?.toInt() ?: "?"}${if (prop("mute") == "yes") " MUTED" else ""}"
     }
 
     // Stutter diagnostics: cache stalls as they happen, and every 30 s while playing what dropped and why.
@@ -255,7 +268,7 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
             "input ${prop("cache-speed")?.toLongOrNull()?.let { it / 1024 } ?: "?"} KB/s, hwdec ${prop("hwdec-current")?.ifBlank { "no" } ?: "?"}, " +
             "fps ${prop("estimated-vf-fps")?.toDoubleOrNull()?.let { "%.1f".format(Locale.ROOT, it) } ?: "?"}, " +
             "display ${prop("display-fps")?.toDoubleOrNull()?.let { "%.0f".format(Locale.ROOT, it) } ?: "?"} Hz, " +
-            (r?.let { "frames ${it.frameSeq.value}, " } ?: "") +
+            (r?.let { "frames ${it.frameSeq.value}, " } ?: "") + "audio: ${audioState()}, " +
             "GC ${gc.first - lastGc.first}x ${gc.second - lastGc.second} ms, max poll gap $pollGapMax ms, " +
             "heap ${(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) shr 20} MB")
         lastDrops = drops; lastGc = gc; pollGapMax = 0
@@ -263,6 +276,7 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
 
     override fun open(source: PlaybackSource) {
         currentStarted = false
+        audioLogged = false
         lastError = null
         openGeneration++
         currentHeaders = source.headers + (source.referer?.takeIf { it.isNotBlank() && source.headers.keys.none { k -> k.equals("Referer", true) } }

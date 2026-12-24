@@ -114,13 +114,23 @@ private class PlayerSession(
     /** Loading screen over: play the best source by priority (lookup finished, or "Skip loading"). */
     fun startBest(): Boolean {
         if (current != null) return true
-        // Watch party: the host's source first (same name), if this machine found it too.
+        // Watch party: what played for this member last time, then the host's source (same name), then the usual order.
         val roomSource = party.preferredSource(req.card.provider, req.card.url, req.episode.data)
-        val best = alternatives().firstOrNull { it.playable && it.url !in failed && roomSource != null && it.name.ifBlank { it.source } == roomSource }
+        val best = party.workingSource(req.card.url)?.first?.match(alternatives(), settings.defaultQuality.value) { it.playable && it.url !in failed }
+            ?: alternatives().firstOrNull { it.playable && it.url !in failed && roomSource != null && it.name.ifBlank { it.source } == roomSource }
             ?: alternatives().firstOrNull { it.playable && it.url !in failed } ?: return false
         open(best, req.startMs)
         return true
     }
+    private val openedAt = System.currentTimeMillis()
+    /** The lookup is still running: start now? Not yet while a party's proven source for this title may still turn up. */
+    private fun startEarly(links: List<SourceLink>) {
+        val (choice, sameTitle) = party.workingSource(req.card.url) ?: (null to false)
+        val found = choice != null && links.any { it.playable && it.url !in failed && it.source.ifBlank { it.name }.equals(choice.source, true) && it.quality == choice.quality }
+        val wait = sameTitle && System.currentTimeMillis() - openedAt < PARTY_SOURCE_WAIT_MS
+        if (found || (!wait && enoughPreferred(links))) startBest()
+    }
+
     /** [EARLY_START_COUNT] playable links at the preferred quality ("Auto" adaptive streams count); off for "Best available". */
     private fun enoughPreferred(links: List<SourceLink>): Boolean =
         cloudstream.desktop.app.countPreferred(links, settings.defaultQuality.value, failed.toSet()) >= cloudstream.desktop.app.EARLY_START_COUNT
@@ -170,6 +180,19 @@ private class PlayerSession(
             else -> if (!choice.startsWith(EMBEDDED_CHOICE)) ui.selectedSub = choice
         }
         runCatching { h.player.open(src) }.onFailure { c.services.toast("Player error: ${it.message}") }
+        applyPicture()
+    }
+
+    private fun applyRemembered(inParty: Boolean) {
+        val g = c.services.globalSettings
+        ui.volume = (if (inParty) g.playerVolume(true) else null) ?: settings.playerVolume(false) ?: 100
+        ui.resizeMode = (if (inParty) g.resizeMode(true) else null) ?: settings.resizeMode(false) ?: 0
+        if (current != null) applyPicture() // else open() does: setting it now would start mpv too early
+    }
+    private fun applyPicture() {
+        dp?.setVolume(ui.volume)
+        mpv?.setProperty("keepaspect", if (ui.resizeMode == 2) "no" else "yes")
+        mpv?.setProperty("panscan", if (ui.resizeMode == 1) "1.0" else "0.0")
     }
 
     /** Fallback (or reopen) moving to [l]; continues where the previous source was. */
@@ -229,8 +252,8 @@ private class PlayerSession(
         ui.onSpeed = {
             when {
                 !party.inSync -> { ui.speed = it; dp?.setSpeed(it); settings.setPlaybackSpeed(it) }
-                partyGuest -> c.services.toast("Only the host can change the speed")
-                else -> { ui.speed = it; party.changeSpeed(it) }
+                partyGuest -> ui.hint = "Only the host can change the speed"
+                else -> { ui.speed = it; party.changeSpeed(it, keep = true) }
             }
         }
         // Party host: the hold speeds up the whole room (room speed, back to the set speed on release).
@@ -239,7 +262,7 @@ private class PlayerSession(
         ui.onHoldSpeed = { s ->
             when {
                 !party.inSync -> dp?.setSpeed(s ?: ui.speed)
-                partyGuest -> if (s != null) c.services.toast("Only the host can speed up the party")
+                partyGuest -> if (s != null) ui.hint = "Only the host can speed up the party"
                 s != null -> { beforeHold = ui.speed; party.changeSpeed(s) }
                 else -> { ui.speed = beforeHold; party.changeSpeed(beforeHold) }
             }
@@ -255,11 +278,13 @@ private class PlayerSession(
             val f = java.io.File(dir, "streamlet-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")) + ".png")
             if (mpv?.screenshotTo(f) == true) c.services.toast("Snapshot saved: ${f.absolutePath}") else c.services.toast("Snapshot failed")
         }
-        ui.onVolume = { ui.volume = it; dp?.setVolume(it) }
+        ui.onVolume = { v ->
+            ui.volume = v; dp?.setVolume(v)
+            party.inSync.let { p -> (if (p) c.services.globalSettings else settings).setPlayerVolume(v, p) }
+        }
         ui.onResize = { mode ->
-            ui.resizeMode = mode
-            mpv?.setProperty("keepaspect", if (mode == 2) "no" else "yes")
-            mpv?.setProperty("panscan", if (mode == 1) "1.0" else "0.0")
+            ui.resizeMode = mode; applyPicture()
+            party.inSync.let { p -> (if (p) c.services.globalSettings else settings).setResizeMode(mode, p) }
         }
         ui.onMpv = { args -> mpv?.command(*args.toTypedArray()) }
         ui.onSubDelay = { secs -> ui.subDelay = secs; mpv?.setProperty("sub-delay", "%.3f".format(java.util.Locale.ROOT, secs)) }
@@ -389,7 +414,10 @@ private class PlayerSession(
             h.player.state.collect { st ->
                 lastState = st; ui.applyPlayerState(st)
                 updatePrompts(st)
-                if (st.playing && st.positionMs > 0) playedSinceOpen = true
+                if (st.playing && st.positionMs > 0) {
+                    playedSinceOpen = true
+                    current?.let { l -> partyTarget?.let { party.sourceWorked(it.intended, l) } }
+                }
                 // Tracking: once ~90% watched, raise progress on signed-in trackers (once per play).
                 if (!synced && st.durationMs > 60_000 && st.positionMs >= st.durationMs * 9 / 10) {
                     synced = true
@@ -412,9 +440,14 @@ private class PlayerSession(
                     ui.loadMessage = ls.message ?: "No playable sources found"
                 // Enough good links already: start without waiting for the slow extractors (the lookup keeps going
                 // in the background, so later links still show up in the Source panel).
-                if (current == null && ls != null && ls.loading && enoughPreferred(ls.links)) startBest()
+                if (current == null && ls != null && ls.loading) startEarly(ls.links)
             }
         }
+        // No new link may arrive right when the wait for the party's source is over: look again then.
+        launch { delay(PARTY_SOURCE_WAIT_MS + 100); links()?.takeIf { current == null && it.loading }?.let { startEarly(it.links) } }
+        launch { party.hints.collect { ui.hint = it } }
+        // Volume and picture size: the party's own while following it, the user's otherwise (also when that changes mid-video).
+        launch { party.inSyncChanges.collect { applyRemembered(it) } }
         launch { c.fullscreen.collect { ui.fullscreen = it } }
         // Skip times for every file opened (a source switch is another file), and the end-of-episode countdown.
         launch { var gen = -1; while (true) { if (generation != gen) { gen = generation; segments = emptyList(); skipped.clear(); launch { loadSegments(gen) } }; delay(300) } }
@@ -528,6 +561,9 @@ private class PlayerSession(
     }
 }
 
+/** Watch party: how long the next episode waits for the source that worked so far before taking another good one. */
+private const val PARTY_SOURCE_WAIT_MS = 15_000L
+
 /** The open player's libmpv instance, for diagnostics (RealPlayShot). */
 object PlayerDebug { @Volatile var player: cloudstream.desktop.player.LibMpvPlayer? = null }
 
@@ -559,21 +595,24 @@ fun PlayerScreen(c: AppController, req: PlayRequest) {
     val session = remember(h) { h?.let { PlayerSession(c, req, dm, it, ui).also { s -> s.wireActions() } } }
     LaunchedEffect(session) { session?.run() }
 
-    // Persist the resume point when leaving; leave fullscreen too.
+    // Persist the resume point when leaving.
     DisposableEffect(session) {
         onDispose {
             session?.let { if (it.lastState.positionMs > 0) saveResume(c, req, it.lastState) }
             if (PlayerDebug.player === h?.player) PlayerDebug.player = null
             session?.partyTarget?.let { c.party.unregister(it) } // the party never touches a released player
             h?.release()
-            c.fullscreen.value = false
         }
     }
     // Leaving the player (not the null -> session switch above): stop looking for this episode's sources.
     DisposableEffect(req) {
         onDispose {
             dm.cancelSources(req.episode)
-            if (c.nav.current !is cloudstream.desktop.app.vm.Screen.Player) c.party.leftPlayer()
+            // Not for the next episode, which is another player screen right away: it stays fullscreen.
+            if (c.nav.current !is cloudstream.desktop.app.vm.Screen.Player) {
+                c.fullscreen.value = false
+                c.party.leftPlayer()
+            }
         }
     }
 

@@ -15,7 +15,7 @@ remain the official ones; this exists for building on Windows.
 import argparse, gzip, hashlib, io, os, tarfile, time
 
 APP = "streamlet"
-JVM_ARGS = "-Xmx3g --enable-native-access=ALL-UNNAMED -Dfile.encoding=UTF-8 -Dcompose.application.configure.swing.globals=true"
+JVM_ARGS = "-Xmx4g --enable-native-access=ALL-UNNAMED -Dfile.encoding=UTF-8 -Dcompose.application.configure.swing.globals=true"
 
 LAUNCHER = """#!/bin/sh
 # Streamlet launcher: the bundled Java runtime, the app's jars.

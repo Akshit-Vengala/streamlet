@@ -13,7 +13,7 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
-    maxHeapSize = "3g"
+    maxHeapSize = "4g"
     // Opt-in live tests: -Pcs.live=true (downloads and EXECUTES third-party plugin code).
     systemProperty("cs.live", providers.gradleProperty("cs.live").orElse("false").get())
     systemProperty("cs.live.names", providers.gradleProperty("cs.live.names").orElse("").get())
@@ -25,7 +25,7 @@ tasks.withType<Test>().configureEach {
 tasks.register<JavaExec>("convertRaw") {
     mainClass.set("cloudstream.desktop.loader.ConverterMainKt")
     classpath = sourceSets["main"].runtimeClasspath
-    maxHeapSize = "3g"
+    maxHeapSize = "4g"
     doFirst { args = listOf(project.property("cs3") as String, project.property("out") as String) }
 }
 
@@ -40,6 +40,6 @@ tasks.register<JavaExec>("scanPlugins") {
 tasks.register<JavaExec>("splitProbe") {
     mainClass.set("cloudstream.desktop.loader.SplitProbeKt")
     classpath = sourceSets["main"].runtimeClasspath
-    maxHeapSize = "3g"
+    maxHeapSize = "4g"
     doFirst { args = listOf(project.property("jar") as String, project.property("cls") as String) }
 }

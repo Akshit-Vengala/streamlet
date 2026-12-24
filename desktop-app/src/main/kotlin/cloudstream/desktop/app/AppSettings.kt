@@ -11,6 +11,19 @@ enum class ExtUpdateMode(val label: String) {
     Auto("Install updates automatically"), Notify("Only tell me about updates"), Off("Don't check")
 }
 
+/**
+ * The card that draws the window on laptops with two (Windows). Read at start-up, before the window opens and the settings
+ * store is loaded, so it has its own small file.
+ */
+enum class GraphicsCard(val label: String, val skiko: String) {
+    Dedicated("Dedicated, e.g. NVIDIA (default)", "discrete"), BuiltIn("Built-in, e.g. AMD or Intel", "integrated");
+    companion object {
+        private fun file(root: java.io.File) = java.io.File(root, "graphics-card.txt")
+        fun read(root: java.io.File): GraphicsCard = runCatching { valueOf(file(root).readText().trim()) }.getOrDefault(Dedicated)
+        fun write(root: java.io.File, g: GraphicsCard) = file(root).writeText(g.name)
+    }
+}
+
 data class WindowPrefs(val width: Int, val height: Int, val x: Int?, val y: Int?, val maximized: Boolean)
 
 /** User preferences persisted in a [KeyValueStore] namespace (JSON on disk when backed by `:storage`). */
@@ -95,6 +108,21 @@ class AppSettings(
     /** Playback speed: kept from the last time the user set it (panel, keys), across episodes and restarts. */
     val playbackSpeed: StateFlow<Double> = _speed.asStateFlow()
     fun setPlaybackSpeed(s: Double) { val v = s.coerceIn(0.1, 4.0); _speed.value = v; kv.set("ui/playbackSpeed", v) }
+
+    // Remembered by the player, no settings screen. A watch party has its own set (machine-wide: read and written on the
+    // global settings), so the room's loudness or speed never changes what the user has when watching alone.
+    fun playerVolume(party: Boolean): Int? = int(if (party) "partyVolume" else "volume")?.coerceIn(0, 130)
+    fun setPlayerVolume(v: Int, party: Boolean) = kv.set(if (party) "ui/partyVolume" else "ui/volume", v)
+    /** Picture size: 0 fit, 1 fill, 2 stretch. */
+    fun resizeMode(party: Boolean): Int? = int(if (party) "partyResize" else "resize")?.takeIf { it in 0..2 }
+    fun setResizeMode(m: Int, party: Boolean) = kv.set(if (party) "ui/partyResize" else "ui/resize", m)
+    /** The speed and "everyone may control" this user last set as a party's host: the next party starts with them. */
+    var partySpeed: Double
+        get() = kv.get("ui/partySpeed", Double::class.javaObjectType)?.takeIf { it in 0.1..4.0 } ?: 1.0
+        set(v) = kv.set("ui/partySpeed", v.coerceIn(0.1, 4.0))
+    var partyEveryoneControls: Boolean
+        get() = kv.get("ui/partyEveryoneControls", Boolean::class.javaObjectType) ?: false
+        set(v) = kv.set("ui/partyEveryoneControls", v)
 
     private val _partyName = MutableStateFlow(str("partyName") ?: "")
     /** The name shown to others in a watch party (machine-wide; read from the default profile's settings). */

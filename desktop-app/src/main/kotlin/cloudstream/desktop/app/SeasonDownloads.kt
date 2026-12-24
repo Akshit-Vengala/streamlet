@@ -29,8 +29,8 @@ data class SourceChoice(val source: String, val name: String, val quality: Int, 
     }
 
     /** The same source among [links]: the same link name and quality, else the same quality, else the best fit. */
-    fun match(links: List<SourceLink>, preferredQuality: Int): SourceLink? {
-        val same = links.filter { it.downloadable() && it.source.ifBlank { it.name }.equals(source, true) }
+    fun match(links: List<SourceLink>, preferredQuality: Int, usable: (SourceLink) -> Boolean = { it.downloadable() }): SourceLink? {
+        val same = links.filter { usable(it) && it.source.ifBlank { it.name }.equals(source, true) }
         if (same.isEmpty()) return null
         return same.firstOrNull { it.name == name && it.quality == quality }
             ?: same.firstOrNull { it.quality == quality }

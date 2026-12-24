@@ -94,7 +94,8 @@ data class PartyUi(
 }
 
 sealed interface PartyEvent {
-    data class Toast(val text: String) : PartyEvent
+    /** [quiet]: routine playback news (pause, seek, waiting), shown as a small short hint instead of a popup. */
+    data class Toast(val text: String, val quiet: Boolean = false) : PartyEvent
     data class ChatLine(val name: String, val text: String, val self: Boolean) : PartyEvent
     data class Reaction(val name: String, val emoji: String, val self: Boolean = false) : PartyEvent
     /** Someone without control asked for [action] (shown to the host). */
@@ -181,13 +182,13 @@ class PartySession(
     // ---- lifecycle -------------------------------------------------------------------------------------------
 
     /** Start a room with this member as host, playing what the local player has open (if anything). */
-    fun host(mode: ControlMode = ControlMode.Everyone) = start {
+    fun host(mode: ControlMode = ControlMode.Everyone, speed: Double = 1.0) = start {
         val t = now()
         welcomed = true
         _ui.update {
             it.copy(
                 connected = true, hostId = selfId, mode = mode, members = listOf(Member(selfId, selfName, 1)),
-                room = RoomState(seq = 1, media = player.currentMedia(), positionMs = player.positionMs(), atHostMs = t, playing = player.isPlaying()),
+                room = RoomState(seq = 1, media = player.currentMedia(), positionMs = player.positionMs(), atHostMs = t, playing = player.isPlaying(), speed = speed),
             )
         }
         setSpeed(st.room.speed)
@@ -272,7 +273,7 @@ class PartySession(
                 val t = now()
                 if (t - lastAskToastAt >= ASK_TOAST_GAP_MS) {
                     lastAskToastAt = t
-                    _events.emit(PartyEvent.Toast("Only the host controls playback - asked them to ${a.name.lowercase()}"))
+                    _events.emit(PartyEvent.Toast("Only the host controls playback - asked them to ${a.name.lowercase()}", quiet = true))
                 }
             }
         }
@@ -327,10 +328,19 @@ class PartySession(
             delay(config.speedDebounceMs)
             val r = st.room
             if (!st.isHost || r.speed == x) return@launchSafe
+            log("Room speed ${fmtSpeed(r.speed)}x -> ${fmtSpeed(x)}x")
             val t = now()
             // Rebase the timeline at the change: positionAt multiplies elapsed time by speed.
             setRoom(r.copy(speed = x, positionMs = r.positionAt(t), atHostMs = if (r.startsLaterThan(t)) r.atHostMs else t))
         }
+    }
+
+    /** Host: the source [media] turned out to play from, for guests still looking for theirs. Moves nobody's player. */
+    fun setSource(media: MediaRef) = launchSafe {
+        val m = st.room.media
+        if (!st.isHost || m == null || !m.sameAs(media) || m.sourceName == media.sourceName) return@launchSafe
+        _ui.update { it.copy(room = it.room.copy(media = m.copy(sourceName = media.sourceName))) }
+        broadcastState()
     }
 
     fun setMode(mode: ControlMode) = hostOnly { _ui.update { it.copy(mode = mode) } }
@@ -340,8 +350,10 @@ class PartySession(
     /** Hand the host role to [id]; it rebases the room onto its own clock when it sees the roster. */
     fun makeHost(id: String) = hostOnly {
         if (st.member(id) == null || id == selfId) return@hostOnly
+        speedJob?.cancel() // a change still settling would be the old host's
         _ui.update { it.copy(hostId = id) }
-        clock.reset(); pingsSent = 0; lastSeen[id] = now()
+        clock.reset(); pingsSent = 0; lastPingAt = Long.MIN_VALUE / 2; lastSeen[id] = now()
+        _events.tryEmit(PartyEvent.Toast("${nameOf(id)} is now the host"))
     }
 
     private fun hostOnly(block: () -> Unit) = launchSafe {
@@ -440,8 +452,8 @@ class PartySession(
         val speedChanged = explicit && s.speed != st.room.speed && st.room.seq > 0
         _ui.update { it.copy(room = s) }
         if (s.waiting) forceStatus = true
-        if (speedChanged) _events.emit(PartyEvent.Toast("${nameOf(st.hostId)} set the speed to ${fmtSpeed(s.speed)}x"))
-        if (explicit && m.by != null && m.by != selfId && m.action != null) _events.emit(PartyEvent.Toast(describe(m.by, m.action, s)))
+        if (speedChanged) log("${nameOf(st.hostId)} set the speed to ${fmtSpeed(s.speed)}x") // no message: every hold-for-2x would show two
+        if (explicit && m.by != null && m.by != selfId && m.action != null) _events.emit(PartyEvent.Toast(describe(m.by, m.action, s), quiet = m.action != Action.Episode))
         if (st.detached && m.by == selfId && m.action == Action.Episode) attach() // the host took this member's video
         applyRoom(s, explicit)
     }
@@ -493,7 +505,7 @@ class PartySession(
         if (a == Action.Seek || a == Action.Episode) lastPositionChange = s.seq to by
         _ui.update { it.copy(room = s) }
         send(StateMsg(selfId, s, by, a))
-        if (by != null && by != selfId && a != null) _events.emit(PartyEvent.Toast(describe(by, a, s)))
+        if (by != null && by != selfId && a != null) _events.emit(PartyEvent.Toast(describe(by, a, s), quiet = a != Action.Episode))
         applyRoom(s, explicit = true)
     }
 
@@ -535,7 +547,7 @@ class PartySession(
             if (stalled.isNotEmpty()) {
                 waitStartedAt = t
                 setRoom(r.copy(playing = false, waiting = true, positionMs = r.positionAt(t), atHostMs = t))
-                _events.emit(PartyEvent.Toast("Waiting for ${stalled.joinToString { it.first.name }}"))
+                _events.emit(PartyEvent.Toast("Waiting for ${stalled.joinToString { it.first.name }}", quiet = true))
             }
         } else if (r.waiting) {
             val notReady = active.filter { (_, s) -> !(s.at >= waitStartedAt && isReady(s.buffering, s.aheadMs)) }
@@ -545,7 +557,7 @@ class PartySession(
                 setRoom(r.copy(playing = true, waiting = false, atHostMs = startAt(t)))
                 if (notReady.isNotEmpty()) {
                     gaveUpOn += notReady.map { it.first.id } // or the room would pause for them again right away
-                    _events.emit(PartyEvent.Toast("Continuing without ${notReady.joinToString { it.first.name }}"))
+                    _events.emit(PartyEvent.Toast("Continuing without ${notReady.joinToString { it.first.name }}", quiet = true))
                 }
             }
         }

@@ -116,13 +116,18 @@ class DesktopPluginRepository(
         }
         val dir = repoDir(plugin.repoUrl).also { it.mkdirs() }
         val cs3 = File(dir, "${safeName(plugin.internalName)}.cs3")
-        val old = state.installed.firstOrNull { it.info.internalName == plugin.internalName }
-        if (old != null) loader.unload(File(old.cs3Path)) // Windows cannot overwrite a file held open by a classloader.
+        // Converting takes long (half a minute for big ones) and the app may be closed meanwhile: the installed version
+        // stays in place, loaded and matching its record, until the new one is ready.
         val tmp = File.createTempFile("download", ".tmp", dir)
-        tmp.writeBytes(bytes)
-        atomicMove(tmp, cs3)
-        val jar = converter.convert(cs3, hash)
-        readCs3Manifest(cs3) // validate early
+        val jar = try {
+            tmp.writeBytes(bytes)
+            readCs3Manifest(tmp) // validate early
+            converter.convert(tmp, hash).also {
+                val old = state.installed.firstOrNull { it.info.internalName == plugin.internalName }
+                if (old != null) loader.unload(File(old.cs3Path)) // Windows cannot overwrite a file held open by a classloader.
+                atomicMove(tmp, cs3)
+            }
+        } finally { tmp.delete() }
         val rec = InstalledRecord(plugin, cs3.absolutePath, jar.absolutePath, hash)
         writeState(state.copy(installed = state.installed.filter { it.info.internalName != plugin.internalName } + rec))
         InstalledPlugin(plugin, cs3.absolutePath, jar.absolutePath)

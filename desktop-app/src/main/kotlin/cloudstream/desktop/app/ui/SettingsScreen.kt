@@ -106,6 +106,16 @@ private fun PlayerSection(c: AppController) {
         SettingRow("Preferred quality", "Sources closest to this (at or below it first) are tried first.") {
             Dropdown(AppSettings.qualityChoices.firstOrNull { it.first == quality }?.second ?: "${quality}p", AppSettings.qualityChoices, { it.second }) { st.setDefaultQuality(it.first) }
         }
+        if (cloudstream.desktop.contracts.Os.isWindows) {
+            val root = c.services.rootDir
+            var card by remember { mutableStateOf(cloudstream.desktop.app.GraphicsCard.read(root)) }
+            SettingRow("Graphics card", "For laptops with two. Try the built-in one if the app freezes or crashes. Restart Streamlet to apply.") {
+                Dropdown(card.label, cloudstream.desktop.app.GraphicsCard.entries.toList(), { it.label }) {
+                    runCatching { cloudstream.desktop.app.GraphicsCard.write(root, it) }
+                        .onSuccess { _ -> card = it }.onFailure { e -> c.services.toast("Could not save: ${e.message}") }
+                }
+            }
+        }
         Spacer8()
         Group("Episodes")
         SettingRow("Play the next episode automatically", "A 5-second countdown at the end, which you can cancel.") { Switch(autoNext, { st.setAutoNextEpisode(it) }) }

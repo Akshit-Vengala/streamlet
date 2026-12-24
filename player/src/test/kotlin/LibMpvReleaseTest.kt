@@ -39,6 +39,32 @@ class LibMpvReleaseTest {
         assertEquals(1, calls.count { it == "mpv_terminate_destroy" })
     }
 
+    @Test fun `the log says what the sound is doing`() {
+        assumeTrue(System.getProperty("cloudstream.mpv.tests") == "true" && MpvLocator.findDll() != null)
+        val wav = java.io.File.createTempFile("tone", ".wav")
+        val pcm = ByteArray(44_100 * 2 * 8) // 8 s of mono 16-bit silence
+        javax.sound.sampled.AudioSystem.write(javax.sound.sampled.AudioInputStream(pcm.inputStream(),
+            javax.sound.sampled.AudioFormat(44_100f, 16, 1, true, false), pcm.size / 2L), javax.sound.sampled.AudioFileFormat.Type.WAVE, wav)
+        val lines = CopyOnWriteArrayList<String>(); val seen = CountDownLatch(1)
+        val h = object : java.util.logging.Handler() {
+            override fun publish(r: java.util.logging.LogRecord) { if (r.message.startsWith("Audio: ")) { lines += r.message; seen.countDown() } }
+            override fun flush() {}
+            override fun close() {}
+        }
+        val log = java.util.logging.Logger.getLogger("streamlet.mpv").apply { addHandler(h) }
+        val mute = System.setProperty("cloudstream.mpv.mute", "true") // never make noise on the user's machine
+        val p = LibMpvPlayer(renderMode = true)
+        try {
+            p.open(cloudstream.desktop.contracts.PlaybackSource(wav.absolutePath, emptyMap(), null, false, false, emptyList()))
+            assertTrue(seen.await(15, TimeUnit.SECONDS), "logged")
+            println(lines)
+            assertContains(lines.single(), "of 1, pcm_s16le 1 ch"); assertContains(lines.single(), "MUTED")
+        } finally {
+            p.release(); log.removeHandler(h); wav.delete()
+            if (mute == null) System.clearProperty("cloudstream.mpv.mute") else System.setProperty("cloudstream.mpv.mute", mute)
+        }
+    }
+
     @Test fun `released players leave no render thread behind`() {
         assumeTrue(System.getProperty("cloudstream.mpv.tests") == "true" && MpvLocator.findDll() != null)
         fun renderThreads() = Thread.getAllStackTraces().keys.count { it.name == "mpv-render" }

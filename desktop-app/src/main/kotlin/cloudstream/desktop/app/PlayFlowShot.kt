@@ -78,6 +78,13 @@ object PlayFlowShot {
             check(opened.size == 1, "end of lookup does not restart playback after skip ($opened)")
             c.back(); frames(300)
             check(vm.state.value.links.episode == null, "leaving the player stops the lookup")
+
+            // 3) Fullscreen survives the next episode, not leaving the player.
+            c.playEpisode(vm, eps[0]); frames(800); c.fullscreen.value = true; frames(300)
+            c.back(); c.playEpisode(vm, eps[1]); frames(800)
+            check(c.nav.current is Screen.Player && c.fullscreen.value, "next episode stays fullscreen")
+            c.back(); frames(300)
+            check(!c.fullscreen.value, "leaving the player leaves fullscreen")
         } catch (e: Throwable) { e.printStackTrace(); rc = 2 }
         finally { scene.close(); services.close() }
         println(if (rc == 0) "RESULT: PLAY FLOW OK" else "RESULT: FAILED")

@@ -2,8 +2,10 @@ package cloudstream.desktop.app.party
 
 import cloudstream.desktop.app.AppController
 import cloudstream.desktop.app.AppLog
+import cloudstream.desktop.app.SourceChoice
 import cloudstream.desktop.app.domain.EpisodeItem
 import cloudstream.desktop.app.domain.MediaCard
+import cloudstream.desktop.app.domain.SourceLink
 import cloudstream.desktop.app.vm.DetailsLoad
 import cloudstream.desktop.app.vm.DetailsViewModel
 import cloudstream.desktop.app.vm.Screen
@@ -13,10 +15,17 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -45,7 +54,7 @@ interface PartyTarget {
 }
 
 /** A chat panel line. */
-data class PartyChatLine(val name: String, val text: String, val self: Boolean, val system: Boolean = false)
+data class PartyChatLine(val name: String, val text: String, val self: Boolean, val system: Boolean = false, val quiet: Boolean = false)
 
 /** The active party as the UI sees it. */
 class PartyInfo(val code: String, val link: String, val session: PartySession, internal val scope: CoroutineScope)
@@ -77,7 +86,25 @@ class PartyManager(private val c: AppController) {
     val isActive: Boolean get() = _active.value != null
     val isGuest: Boolean get() = session?.ui?.value?.isHost == false
     /** The open player follows the room. false = no party, an empty room, or watching / browsing on one's own. */
-    val inSync: Boolean get() = session?.ui?.value?.let { !it.detached && it.room.media != null } ?: false
+    val inSync: Boolean get() = session?.ui?.value?.let(::follows) ?: false
+    val inSyncChanges = _active.flatMapLatest { i -> i?.session?.ui?.map(::follows) ?: flowOf(false) }.distinctUntilChanged()
+    private fun follows(u: PartyUi) = !u.detached && u.room.media != null
+
+    /**
+     * The source that last played for THIS member in this party, tried first for the next episode. Every member keeps
+     * their own (links, regions and blocks differ per person), so together they hold the combination that worked.
+     */
+    @Volatile private var worked: Worked? = null
+    private class Worked(val link: SourceLink, val titleUrl: String, val choice: SourceChoice)
+
+    fun sourceWorked(media: MediaRef, link: SourceLink) {
+        if (!inSync || link.isLocalFile || worked?.let { it.link === link && it.titleUrl == media.titleUrl } == true) return
+        worked = Worked(link, media.titleUrl, SourceChoice.of(link, emptyList()))
+        session?.setSource(media)
+    }
+    /** See [worked]; the flag: it played this very title, so it is worth waiting a little for. */
+    fun workingSource(titleUrl: String): Pair<SourceChoice, Boolean>? =
+        worked?.takeIf { inSync }?.let { it.choice to (it.titleUrl == titleUrl) }
 
     init {
         // Closing the app says goodbye, so the others do not wait for a timeout.
@@ -96,12 +123,13 @@ class PartyManager(private val c: AppController) {
             ?: System.getProperty("user.name").orEmpty()
     }
 
-    /** Guests watch what the host plays: only the host controls play / pause / seek / speed (see [PartySession.setMode]). */
+    /** Guests watch what the host plays: unless the host chose otherwise, only they control it ([setEveryoneControls]). */
     fun start(name: String) {
         if (isActive) return
         val key = PartyKey.random()
         val s = open(key, name) ?: return
-        s.host(ControlMode.HostOnly)
+        val g = c.services.globalSettings
+        s.host(if (g.partyEveryoneControls) ControlMode.Everyone else ControlMode.HostOnly, g.partySpeed)
         // A video still loading is the room's video too (the session only sees loaded ones).
         synchronized(lock) { target?.takeIf { !it.loaded() } }?.let { s.changeEpisode(it.intended) }
         _chat.value = listOf(PartyChatLine("", "Watch party started. Share the code: ${key.code}", self = false, system = true))
@@ -120,6 +148,12 @@ class PartyManager(private val c: AppController) {
         return true
     }
 
+    /** Host: may guests play, pause and seek too? Remembered for the next party. */
+    fun setEveryoneControls(on: Boolean) {
+        c.services.globalSettings.partyEveryoneControls = on
+        session?.setMode(if (on) ControlMode.Everyone else ControlMode.HostOnly)
+    }
+
     /** Leave the party (a host hands it to someone else first); [endForAll] (host only) closes it for everyone. */
     fun leave(endForAll: Boolean = false) {
         val info = _active.value ?: return
@@ -135,6 +169,7 @@ class PartyManager(private val c: AppController) {
     }
 
     private fun open(key: PartyKey, chosenName: String): PartySession? {
+        worked = null
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
         val transport = PublicRelayTransport(key.roomId, scope = c.services.scope, log = { log.info(it) })
         transport.start()
@@ -152,7 +187,7 @@ class PartyManager(private val c: AppController) {
 
     private fun onEvent(e: PartyEvent) {
         when (e) {
-            is PartyEvent.Toast -> { toast(e.text); system(e.text) }
+            is PartyEvent.Toast -> { if (e.quiet) { log.info(e.text); _hints.tryEmit(e.text) } else toast(e.text); system(e.text, e.quiet) }
             is PartyEvent.ChatLine -> { add(PartyChatLine(e.name, e.text, e.self)); if (!e.self) toast("${e.name}: ${e.text}") }
             is PartyEvent.Reaction -> { add(PartyChatLine(e.name, e.emoji, e.self)); if (!e.self) toast("${e.name} ${e.emoji}") }
             PartyEvent.Ended -> { c.services.toast("The host ended the watch party"); leave() }
@@ -164,6 +199,9 @@ class PartyManager(private val c: AppController) {
             }
         }
     }
+    private val _hints = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    /** Routine playback news for the open player (see [PartyEvent.Toast.quiet]). */
+    val hints: SharedFlow<String> = _hints.asSharedFlow()
     private var lastToast: Pair<String, Long>? = null
     /** The same popup again within a couple of seconds (spam, repeats) is shown once; it still goes to the chat log. */
     private fun toast(text: String) {
@@ -172,8 +210,9 @@ class PartyManager(private val c: AppController) {
         lastToast = text to t
         c.services.toast(text)
     }
-    private fun system(text: String) = add(PartyChatLine("", text, self = false, system = true))
-    private fun add(l: PartyChatLine) { _chat.value = (_chat.value + l).takeLast(200) }
+    private fun system(text: String, quiet: Boolean = false) = add(PartyChatLine("", text, self = false, system = true, quiet = quiet))
+    /** Routine news in a row keeps only its newest line, or pausing and seeking would push the chat away. */
+    private fun add(l: PartyChatLine) { _chat.value = (_chat.value.let { if (l.quiet && it.lastOrNull()?.quiet == true) it.dropLast(1) else it } + l).takeLast(200) }
 
     // ---- controls from the player screen ---------------------------------------------------------------------
 
@@ -183,8 +222,11 @@ class PartyManager(private val c: AppController) {
         scope?.launch { if (synchronized(lock) { target?.isPlaying() } == true) s.pause() else s.play() }
     }
     fun seek(ms: Long) { session?.seek(ms.coerceAtLeast(0)) }
-    /** Host only: the room's speed (the session waits for the value to settle before sending it). */
-    fun changeSpeed(x: Double) { session?.changeSpeed(x) }
+    /** Host only: the room's speed (the session waits for the value to settle before sending it). [keep] for the next party. */
+    fun changeSpeed(x: Double, keep: Boolean = false) {
+        if (keep && !isGuest) c.services.globalSettings.partySpeed = x
+        session?.changeSpeed(x)
+    }
     fun seekBy(deltaMs: Long) {
         val s = session ?: return
         scope?.launch { synchronized(lock) { target?.positionMs() }?.let { s.seek((it + deltaMs).coerceAtLeast(0)) } }
@@ -198,7 +240,9 @@ class PartyManager(private val c: AppController) {
 
     /** Source the room plays, for a guest's source pick (null = own priority). */
     fun preferredSource(provider: String, titleUrl: String, episodeData: String): String? =
-        targetRoomMedia?.takeIf { pending?.let { p -> p.provider == provider && p.titleUrl == titleUrl && p.episodeData == episodeData } == true }?.sourceName
+        targetRoomMedia?.takeIf { pending?.let { p -> p.provider == provider && p.titleUrl == titleUrl && p.episodeData == episodeData } == true }
+            // The host may have found its source only after this screen opened.
+            ?.let { m -> session?.ui?.value?.room?.media?.takeIf { it.sameAs(m) }?.sourceName ?: m.sourceName }
 
     // ---- player screens --------------------------------------------------------------------------------------
 

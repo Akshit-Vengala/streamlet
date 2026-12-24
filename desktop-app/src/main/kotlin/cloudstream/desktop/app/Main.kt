@@ -67,8 +67,6 @@ fun main(argv: Array<String>) {
     // Log file, stdout/stderr capture and uncaught exceptions (UI thread included): <data>/logs/streamlet.0.log.
     AppLog.install()
     AppLog.banner(argv)
-    // Draw on the discrete GPU on hybrid laptops (the high-refresh panel is usually wired to it); -D overrides.
-    if (System.getProperty("skiko.directx.gpu.priority") == null) System.setProperty("skiko.directx.gpu.priority", "discrete")
     // CLOUDSTREAM_FPS=1: skiko prints the frame rate and long frames to the console (diagnosing stutter).
     if (System.getenv("CLOUDSTREAM_FPS") == "1") {
         System.setProperty("skiko.fps.enabled", "true"); System.setProperty("skiko.fps.periodSeconds", "2")
@@ -103,6 +101,10 @@ fun main(argv: Array<String>) {
     // The window opens at once with a splash; the services (storage, extension loader, ...) are built on a background
     // thread and the app appears when they are ready.
     val root = AppServices.appRoot(args.dataDir)
+    // Draw on the discrete GPU on hybrid laptops (the high-refresh panel is usually wired to it) unless Settings says
+    // otherwise; -D overrides both.
+    if (System.getProperty("skiko.directx.gpu.priority") == null) System.setProperty("skiko.directx.gpu.priority", GraphicsCard.read(root).skiko)
+    AppLog.get("app").info("Graphics card: ${System.getProperty("skiko.directx.gpu.priority")}")
     val holder = mutableStateOf<AppController?>(null)
     val startupError = mutableStateOf<String?>(null)
     Thread({

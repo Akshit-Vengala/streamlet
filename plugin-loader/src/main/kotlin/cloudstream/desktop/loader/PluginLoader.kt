@@ -84,7 +84,7 @@ class PluginLoader(
     private fun loadUnlogged(displayName: String, cs3: File, jar: File): LoadResult {
         val key = cs3.absolutePath
         if (loaded.containsKey(key)) unload(cs3)
-        var cl: URLClassLoader? = null
+        var cl: PluginClassLoader? = null
         var instance: BasePlugin? = null
         return try {
             val manifest = readCs3Manifest(cs3)
@@ -100,7 +100,7 @@ class PluginLoader(
                 }
                 GuardedParentLoader(parent, g.allowed(gk))
             }
-            cl = URLClassLoader(arrayOf(jar.toURI().toURL()), loaderParent)
+            cl = PluginClassLoader(jar, loaderParent, parent)
             val cls = Class.forName(className, true, cl)
             instance = cls.getDeclaredConstructor().newInstance() as BasePlugin
             instance.filename = key
@@ -108,6 +108,8 @@ class PluginLoader(
             val apis = apisOf(key)
             val lp = LoadedPlugin(cs3, manifest, instance, cl, apis, detectSettingsUi(instance))
             loaded[key] = lp
+            if (cl.replaced.isNotEmpty()) log.info("${manifest.name ?: displayName} uses Android features this app does not have " +
+                "(ignored): ${cl.replaced.sorted().joinToString(limit = 10)}")
             LoadResult.Ok(manifest.name ?: displayName, apis, lp.hasSettingsUi)
         } catch (t: Throwable) {
             // Roll back anything the half-loaded plugin registered.
