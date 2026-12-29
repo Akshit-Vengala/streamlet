@@ -98,12 +98,21 @@ fun main(argv: Array<String>) {
     if ("--relay-probe" in argv) exitProcess(cloudstream.desktop.app.party.RelayProbe.run(argv))
     if (args.screenshots != null) exitProcess(Screenshots.run(args.screenshots))
 
+    // `--serve [port]`: no window; the host for TVs on the home network (see tv-client/README.md).
+    argv.indexOf("--serve").takeIf { it >= 0 }?.let { i ->
+        check(args.fakes || ClasspathCheck.verify()) { "Classpath order is wrong (see above)" }
+        val port = argv.getOrNull(i + 1)?.toIntOrNull() ?: cloudstream.desktop.app.tv.TvServer.DEFAULT_PORT
+        exitProcess(cloudstream.desktop.app.tv.TvServer.run(buildController(args, AppServices.appRoot(args.dataDir)), port))
+    }
+
     // The window opens at once with a splash; the services (storage, extension loader, ...) are built on a background
     // thread and the app appears when they are ready.
     val root = AppServices.appRoot(args.dataDir)
     // Draw on the discrete GPU on hybrid laptops (the high-refresh panel is usually wired to it) unless Settings says
     // otherwise; -D overrides both.
     if (System.getProperty("skiko.directx.gpu.priority") == null) System.setProperty("skiko.directx.gpu.priority", GraphicsCard.read(root).skiko)
+    // Skia otherwise keeps ~500 MB of drawn artwork on the graphics card, which is ordinary RAM on an integrated one.
+    if (System.getProperty("skiko.gpu.resourceCacheLimit") == null) System.setProperty("skiko.gpu.resourceCacheLimit", "128M")
     AppLog.get("app").info("Graphics card: ${System.getProperty("skiko.directx.gpu.priority")}")
     val holder = mutableStateOf<AppController?>(null)
     val startupError = mutableStateOf<String?>(null)
@@ -114,20 +123,8 @@ fun main(argv: Array<String>) {
                 startupError.value = "Streamlet could not start: its libraries are in the wrong order (see the log)."
                 return@Thread
             }
-            val services = if (args.fakes) AppServices.fakes(seedInstalled = true) else AppServices.real(root)
-            val controller = AppController(services)
-            AppLog.get("app").info("Services ready (${services.mode})")
-            // DNS over HTTPS for the extensions' HTTP client: now, and whenever it is changed in Settings.
-            if (services.mode == AppServices.Mode.Real) services.scope.launch {
-                services.globalSettings.dnsProvider.collect { p ->
-                    runCatching { cloudstream.desktop.webview.NetworkDns.apply(p) }
-                        .onSuccess { AppLog.get("network").info("DNS: ${p.label}") }
-                        .onFailure { AppLog.get("network").warning("DNS ${p.label} not applied: $it") }
-                }
-            }
+            val controller = buildController(args, root)
             AppLog.startFreezeWatch()
-            if (!args.fakes) Thread({ runCatching { DiskCleanup.run() }.onFailure { AppLog.get("cleanup").warning("Cleanup failed: $it") } }, "disk-cleanup")
-                .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
             holder.value = controller
         } catch (t: Throwable) {
             AppLog.get("app").severe("Startup failed: $t")
@@ -138,6 +135,24 @@ fun main(argv: Array<String>) {
     AppLog.get("app").info("Window closed, shutting down")
     holder.value?.services?.close()
     exitProcess(0)
+}
+
+/** The services and the controller, without a window: the app and the TV host (`--serve`) both start with this. */
+private fun buildController(args: CliArgs, root: File): AppController {
+    val services = if (args.fakes) AppServices.fakes(seedInstalled = true) else AppServices.real(root)
+    val controller = AppController(services)
+    AppLog.get("app").info("Services ready (${services.mode})")
+    // DNS over HTTPS for the extensions' HTTP client: now, and whenever it is changed in Settings.
+    if (services.mode == AppServices.Mode.Real) services.scope.launch {
+        services.globalSettings.dnsProvider.collect { p ->
+            runCatching { cloudstream.desktop.webview.NetworkDns.apply(p) }
+                .onSuccess { AppLog.get("network").info("DNS: ${p.label}") }
+                .onFailure { AppLog.get("network").warning("DNS ${p.label} not applied: $it") }
+        }
+    }
+    if (!args.fakes) Thread({ runCatching { DiskCleanup.run() }.onFailure { AppLog.get("cleanup").warning("Cleanup failed: $it") } }, "disk-cleanup")
+        .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+    return controller
 }
 
 /** Window size / position, kept in a tiny file so the window can open before the settings store is loaded. */

@@ -23,7 +23,13 @@ import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import cloudstream.desktop.app.AppController
+import cloudstream.desktop.app.AdClips
 import cloudstream.desktop.app.PlayerHandle
+import cloudstream.desktop.app.StreamInfo
+import cloudstream.desktop.app.audioFit
+import cloudstream.desktop.app.hasAds
+import cloudstream.desktop.app.sameLanguage
+import cloudstream.desktop.app.spokenLanguages
 import cloudstream.desktop.app.domain.SourceLink
 import cloudstream.desktop.app.domain.SubtitleItem
 import cloudstream.desktop.app.vm.DetailsLoad
@@ -36,10 +42,14 @@ import cloudstream.desktop.contracts.PlaybackSource
 import cloudstream.desktop.contracts.PlayerState
 import cloudstream.desktop.contracts.ResumePoint
 import cloudstream.desktop.contracts.SubtitleSource
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.awt.Canvas
 import java.awt.datatransfer.StringSelection
@@ -79,6 +89,8 @@ private class PlayerSession(
      * the stream's own track in that language, else an external subtitle url.
      */
     @Volatile private var chosenSub: String? = null
+    /** Language of the audio track the user picked here, kept across source switches; null = the preferred one (Settings). */
+    @Volatile private var chosenAudio: String? = null
     private val EMBEDDED_CHOICE = cloudstream.desktop.player.LibMpvPlayer.SUB_EMBEDDED_PREFIX
     /** Bumped on every open(); the failure watcher restarts its clock for the new file. */
     @Volatile var generation = 0
@@ -116,9 +128,10 @@ private class PlayerSession(
         if (current != null) return true
         // Watch party: what played for this member last time, then the host's source (same name), then the usual order.
         val roomSource = party.preferredSource(req.card.provider, req.card.url, req.episode.data)
-        val best = party.workingSource(req.card.url)?.first?.match(alternatives(), settings.defaultQuality.value) { it.playable && it.url !in failed }
-            ?: alternatives().firstOrNull { it.playable && it.url !in failed && roomSource != null && it.name.ifBlank { it.source } == roomSource }
-            ?: alternatives().firstOrNull { it.playable && it.url !in failed } ?: return false
+        val best = party.workingSource(req.card.url)?.first?.match(alternatives(), settings.defaultQuality.value) { it.playable && it.url !in failed && !hasAds(it, settings.adFiles.value) }
+            ?: alternatives().firstOrNull { it.playable && it.url !in failed && !hasAds(it, settings.adFiles.value) && roomSource != null && it.name.ifBlank { it.source } == roomSource }
+            // All of them seem to have ads: the usual first choice then, not whichever wasn't looked at yet.
+            ?: (if (allAds()) settings.order(alternatives().map { it.copy(adClip = false) }) else alternatives()).firstOrNull { it.playable && it.url !in failed } ?: return false
         open(best, req.startMs)
         return true
     }
@@ -126,14 +139,108 @@ private class PlayerSession(
     /** The lookup is still running: start now? Not yet while a party's proven source for this title may still turn up. */
     private fun startEarly(links: List<SourceLink>) {
         val (choice, sameTitle) = party.workingSource(req.card.url) ?: (null to false)
-        val found = choice != null && links.any { it.playable && it.url !in failed && it.source.ifBlank { it.name }.equals(choice.source, true) && it.quality == choice.quality }
+        val found = choice != null && links.any { it.playable && it.url !in failed && it.source.ifBlank { it.name }.equals(choice.source, true) && it.quality == choice.quality && !hasAds(it, settings.adFiles.value) }
         val wait = sameTitle && System.currentTimeMillis() - openedAt < PARTY_SOURCE_WAIT_MS
-        if (found || (!wait && enoughPreferred(links))) startBest()
+        if (found || (!wait && enoughPreferred(links) && !stillChecking())) startBest()
     }
 
     /** [EARLY_START_COUNT] playable links at the preferred quality ("Auto" adaptive streams count); off for "Best available". */
     private fun enoughPreferred(links: List<SourceLink>): Boolean =
-        cloudstream.desktop.app.countPreferred(links, settings.defaultQuality.value, failed.toSet()) >= cloudstream.desktop.app.EARLY_START_COUNT
+        cloudstream.desktop.app.countPreferred(links.filter(::languageFits), settings.defaultQuality.value, failed.toSet()) >= cloudstream.desktop.app.EARLY_START_COUNT
+
+    /** Good enough to start before the lookup is over: in the preferred audio language; after a while also one that doesn't say. */
+    private fun languageFits(l: SourceLink): Boolean =
+        audioFit(l, settings.audioLang.value) <= if (System.currentTimeMillis() - openedAt < DetailsViewModel.AUTO_PICK_GRACE_MS) 0 else 1
+
+    /** Sources being looked into right now (languages, length), and all that ever were. */
+    private val checking = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val checked = HashSet<String>()
+    private val checks = Semaphore(6)
+    private var readyAt = 0L
+    @Volatile private var startedAt = 0L
+
+    /** Finds out languages and length of the sources: for the Source panel, and to start with the right one. */
+    private fun CoroutineScope.checkSources(links: List<SourceLink>) {
+        if (!h.real) return
+        for (l in links) if (l.playable && !l.isLocalFile && checked.add(l.url)) {
+            checking += l.url
+            launch(Dispatchers.IO) {
+                try {
+                    checks.withPermit { dm.noteStream(l.url, runInterruptible { c.services.streamCheck.look(buildPlaybackSource(req.copy(link = l), "")) }) }
+                } finally { checking -= l.url }
+            }
+        }
+    }
+
+    /** Files whose opening was looked at: true = an ad, false = clean, null value = being looked at or not readable. */
+    private val openings = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<Boolean>>()
+    private val opening = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** The user chose the source playing: leave it alone, whatever it has. */
+    @Volatile private var byHand = req.link != null
+
+    /**
+     * Looks at how the best sources open, a few at a time (see [AdClips]): those with an ad go to the back, so the next
+     * ones come up. Stops at [OPENINGS_AT_ONCE] clean ones, or after [OPENINGS_MAX] files.
+     */
+    private fun CoroutineScope.checkOpenings() {
+        if (mpv == null) return
+        val inLine = alternatives().filter { it.playable && !it.isLocalFile && it.url !in failed && it.url !in checking }
+            .filter { it.fileKey in opening || openings[it.fileKey]?.isPresent != false } // could not be read: on to the next
+        for (l in (inLine.filter { it.url == current?.url } + inLine).distinctBy { it.fileKey }.take(OPENINGS_AT_ONCE)) {
+            val key = l.fileKey
+            if (openings.size >= OPENINGS_MAX || openings.containsKey(key)) continue
+            opening += key
+            openings[key] = java.util.Optional.empty()
+            launch(Dispatchers.IO) {
+                val since = System.currentTimeMillis()
+                try {
+                    val ad = runCatching { runInterruptible { AdClips.opensWithAd(buildPlaybackSource(req.copy(link = l), "")) } }
+                        .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
+                    openings[key] = java.util.Optional.ofNullable(ad)
+                    cloudstream.desktop.app.AppLog.get("player").info("Opening of ${l.source} / ${l.name} (${l.qualityLabel}): " +
+                        "${when (ad) { true -> "ad"; false -> "clean"; null -> "not readable" }}, ${System.currentTimeMillis() - since} ms")
+                    if (ad == true) dm.noteAdClip(key)
+                } finally { opening -= key }
+            }
+        }
+    }
+
+    /** Nothing but ads in the first few files looked at. */
+    private fun allAds() = openings.values.mapNotNull { it.orElse(null) }.let { it.size >= 3 && false !in it }
+
+    /** What was started turned out to have ads: over to a clean source, if that is soon enough not to disturb. */
+    private fun leaveAds() {
+        val cur = current ?: return
+        if (byHand || party.inSync || System.currentTimeMillis() - startedAt > LEAVE_ADS_MS) return
+        val all = alternatives()
+        val playing = all.firstOrNull { it.url == cur.url && it.adClip } ?: return
+        val next = all.firstOrNull {
+            it.playable && it.url !in failed && openings[it.fileKey]?.orElse(null) == false && !hasAds(it, settings.adFiles.value) && sameLanguage(playing, it)
+        } ?: return
+        switchTo(next)
+        c.services.toast("That source had betting ads\nPlaying ${next.name.ifBlank { next.source }} (${next.qualityLabel})")
+    }
+
+    /** Ready to start, but which source is best may still change: a short wait for the checks. */
+    private fun stillChecking(): Boolean {
+        val best = alternatives().firstOrNull { it.playable && it.url !in failed }
+        val looking = best != null && best.fileKey in opening && !allAds()
+        if (checking.isEmpty() && !looking) return false
+        if (readyAt == 0L) readyAt = System.currentTimeMillis()
+        return System.currentTimeMillis() - readyAt < if (looking) OPENING_WAIT_MS else CHECK_WAIT_MS
+    }
+
+    /** Loading screen: starts a source once it is time to. */
+    private fun tryStart() {
+        val ls = links() ?: return
+        if (current != null) return
+        // Enough good links already: start without waiting for the slow extractors (the lookup keeps going in the
+        // background, so later links still show up in the Source panel).
+        if (ls.loading) startEarly(ls.links)
+        // The lookup is over: start the best source by priority (CloudStream waits for every extractor unless "Skip
+        // loading" is pressed).
+        else if (!stillChecking() && !startBest()) ui.loadMessage = ls.message ?: "No playable sources found"
+    }
 
     fun subtitles(): List<SubtitleItem> = links()?.subtitles?.takeIf { it.isNotEmpty() } ?: req.subtitles
 
@@ -147,6 +254,7 @@ private class PlayerSession(
             else -> subs.sortedByDescending { it.url == choice }
         }
         return buildPlaybackSource(req.copy(link = link, startMs = startMs, subtitles = ordered), if (auto) settings.subtitleLang.value else "")
+            .copy(audioLang = chosenAudio ?: settings.audioLang.value)
     }
 
     /** Tells libmpv which subtitle the next file starts with (see [chosenSub]). */
@@ -166,7 +274,7 @@ private class PlayerSession(
     fun open(link: SourceLink, startMs: Long) {
         cloudstream.desktop.app.AppLog.get("player").info("Playing \"${req.card.name}\" from ${link.source} / ${link.name} " +
             "(${link.qualityLabel}) ${cloudstream.desktop.app.redactUrl(link.url)} at ${startMs / 1000} s")
-        wantedMs = startMs; playedSinceOpen = false
+        wantedMs = startMs; playedSinceOpen = false; startedAt = System.currentTimeMillis()
         current = link
         generation++
         ui.current = link
@@ -209,6 +317,7 @@ private class PlayerSession(
      * fresh try even if it failed before; only if it fails does the fallback continue down the priority list.
      */
     fun userPick(l: SourceLink) {
+        byHand = true
         failed -= l.url
         ui.failed = failed.toSet()
         if (current?.url == l.url) { reopens = 0; open(l, resumePoint()); return }
@@ -295,7 +404,10 @@ private class PlayerSession(
         }
         ui.audioTracks = { dp?.audioTracks().orEmpty() }
         ui.subtitleTracks = { dp?.subtitleTracks().orEmpty() }
-        ui.onAudioTrack = { dp?.setAudioTrack(it) }
+        ui.onAudioTrack = { id ->
+            dp?.setAudioTrack(id)
+            ui.audioList.firstOrNull { it.id == id }?.let { t -> chosenAudio = spokenLanguages(listOf(t.lang to t.title)).firstOrNull() }
+        }
         ui.onVideoTrack = { mpv?.setVideoTrack(it) }
         ui.onSubtitleTrack = { dp?.setSubtitleTrack(it) }
         ui.onApply = { src, subChanged, key ->
@@ -322,6 +434,21 @@ private class PlayerSession(
         ui.onUnrankSource = { settings.unrankSource(it) }
         // Hiding re-sorts the list at once (see the priority/hidden collector); what is playing keeps playing.
         ui.onHideSource = { name -> settings.setSourceHidden(name, true); c.services.toast("Hidden: $name (unhide in Source → ⚙ Priority)") }
+        ui.onHasAds = {
+            current?.let { cur ->
+                val playing = alternatives().firstOrNull { it.url == cur.url } ?: cur
+                val marked = hasAds(playing, settings.adFiles.value)
+                settings.setHasAds(playing, !marked)
+                val next = if (marked) null else settings.order(alternatives())
+                    .firstOrNull { it.playable && it.url !in failed && it.url != cur.url && !hasAds(it, settings.adFiles.value) }
+                if (next != null) switchTo(next)
+                c.services.toast(when {
+                    marked -> "Not marked as having ads any more"
+                    next != null -> "Marked as having ads\nTrying ${next.name.ifBlank { next.source }} (${next.qualityLabel})"
+                    else -> "Marked as having ads: it is tried last from now on\nThere is no other source to switch to"
+                })
+            }
+        }
         ui.onUnhideSource = { settings.setSourceHidden(it, false) }
         ui.onSkipLoading = {
             if (!startBest()) c.services.toast("No playable source yet - still searching")
@@ -434,17 +561,13 @@ private class PlayerSession(
                 val ls = links()
                 ui.sources = alternatives(); ui.subtitles = subtitles(); ui.stillSearching = ls?.loading == true
                 ui.loadMessage = ls?.message
-                // Loading screen: when the lookup is over, start the best source by priority (CloudStream waits for
-                // every extractor unless "Skip loading" is pressed).
-                if (current == null && ls != null && !ls.loading && !startBest())
-                    ui.loadMessage = ls.message ?: "No playable sources found"
-                // Enough good links already: start without waiting for the slow extractors (the lookup keeps going
-                // in the background, so later links still show up in the Source panel).
-                if (current == null && ls != null && ls.loading) startEarly(ls.links)
+                this@coroutineScope.checkSources(ui.sources)
+                this@coroutineScope.checkOpenings()
+                tryStart()
             }
         }
-        // No new link may arrive right when the wait for the party's source is over: look again then.
-        launch { delay(PARTY_SOURCE_WAIT_MS + 100); links()?.takeIf { current == null && it.loading }?.let { startEarly(it.links) } }
+        // Some waits (for the party's source, for the checks) end without a new link arriving: keep looking.
+        launch { while (true) { delay(300); this@coroutineScope.checkOpenings(); tryStart(); leaveAds() } }
         launch { party.hints.collect { ui.hint = it } }
         // Volume and picture size: the party's own while following it, the user's otherwise (also when that changes mid-video).
         launch { party.inSyncChanges.collect { applyRemembered(it) } }
@@ -454,10 +577,16 @@ private class PlayerSession(
         launch { autoNext() }
         // Audio streams of the current file (mpv property reads block: never on the UI thread).
         launch(Dispatchers.IO) {
+            var seen = -1
             while (true) {
                 delay(2000)
-                if (current == null) continue
+                val gen = generation
+                val playing = current ?: continue
                 val t = runCatching { dp?.audioTracks() }.getOrNull().orEmpty()
+                // The same twice in a row: these are this file's tracks, not what was left of the one before.
+                if (t == ui.audioList && gen == seen && gen == generation) 
+                    dm.noteStream(playing.url, StreamInfo(spokenLanguages(t.map { it.lang to it.title }), lastState.durationMs))
+                seen = gen
                 if (t != ui.audioList) ui.audioList = t
                 val v = runCatching { mpv?.videoTracks() }.getOrNull().orEmpty()
                 if (v != ui.videoList) ui.videoList = v
@@ -481,8 +610,8 @@ private class PlayerSession(
         launch { settings.hiddenSources.collect { ui.hiddenSources = it.toList() } }
         launch {
             var first = true
-            kotlinx.coroutines.flow.combine(settings.sourcePriority, settings.hiddenSources) { p, _ -> p }.collect { p ->
-                ui.priority = p
+            kotlinx.coroutines.flow.combine(settings.sourcePriority, settings.hiddenSources, settings.adFiles) { p, _, ads -> p to ads }.collect { (p, ads) ->
+                ui.priority = p; ui.adFiles = ads
                 if (!first) dm.reorder()
                 first = false
             }
@@ -563,6 +692,15 @@ private class PlayerSession(
 
 /** Watch party: how long the next episode waits for the source that worked so far before taking another good one. */
 private const val PARTY_SOURCE_WAIT_MS = 15_000L
+/** How long the start waits for sources still being checked (languages, length). */
+private const val CHECK_WAIT_MS = 4_000L
+/** The same while the source it would start with is being looked at for ads. */
+private const val OPENING_WAIT_MS = 8_000L
+/** So many files are looked at before giving up on finding a clean one. */
+private const val OPENINGS_MAX = 20
+private const val OPENINGS_AT_ONCE = 4
+/** Later than this after the start, a source with ads is not switched away from by itself any more. */
+private const val LEAVE_ADS_MS = 60_000L
 
 /** The open player's libmpv instance, for diagnostics (RealPlayShot). */
 object PlayerDebug { @Volatile var player: cloudstream.desktop.player.LibMpvPlayer? = null }

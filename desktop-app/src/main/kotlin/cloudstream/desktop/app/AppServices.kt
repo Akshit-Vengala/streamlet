@@ -88,6 +88,8 @@ class AppServices(
         }
     }
 
+    val streamCheck = StreamCheck { com.lagradost.cloudstream3.app.baseClient }
+
     /** Bumped whenever the provider set may have changed (extension loaded/unloaded). */
     private val _catalogRevision = MutableStateFlow(0)
     val catalogRevision: StateFlow<Int> = _catalogRevision

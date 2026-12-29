@@ -27,7 +27,7 @@ object MpvOptions {
     fun langCodes(lang: String): List<String> {
         val t = lang.trim()
         val loc = java.util.Locale.getAvailableLocales().firstOrNull { it.getDisplayLanguage(java.util.Locale.ENGLISH).equals(t, true) }
-            ?: java.util.Locale.forLanguageTag(t)
+            ?: java.util.Locale.forLanguageTag(if (t.equals("Bengali", true)) "bn" else t) // Java calls it Bangla
         return listOfNotNull(loc.language.takeIf { it.isNotBlank() }, runCatching { loc.isO3Language }.getOrNull()?.takeIf { it.isNotBlank() }, t)
             .filter { it.isNotBlank() && it.none { c -> c == ',' } }.distinct()
     }
@@ -51,6 +51,7 @@ object MpvOptions {
         opts["referrer"] = referer ?: ""
         opts["user-agent"] = ua ?: DEFAULT_UA
         opts["start"] = if (src.startMs > 0) "%.3f".format(java.util.Locale.ROOT, src.startMs / 1000.0) else "0"
+        opts["alang"] = langCodes(src.audioLang).joinToString(",")
         return MpvConfig(src.url, opts, src.subtitles)
     }
 }

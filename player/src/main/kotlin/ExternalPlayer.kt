@@ -66,6 +66,7 @@ class ExternalPlayer(private val kind: Kind) : DesktopPlayer {
                     ?.let { l += "--http-referrer=$it" }
                 source.headers.entries.firstOrNull { it.key.equals("user-agent", true) }
                     ?.let { l += "--http-user-agent=${it.value}" }
+                if (source.audioLang.isNotBlank()) l += "--audio-language=${MpvOptions.langCodes(source.audioLang).joinToString(",")}"
                 if (source.startMs > 0) l += "--start-time=${source.startMs / 1000}"
                 source.subtitles.firstOrNull()?.let { l += "--sub-file=${it.url}" }
                 l + source.url

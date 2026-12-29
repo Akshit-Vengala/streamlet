@@ -170,6 +170,8 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
                     own != null -> setProp("sid", own.id.toString())
                     pick == SUB_OFF -> setProp("sid", "no")
                 }
+                // mpv (alang) goes by language codes; some files only say it in the track's title.
+                matching(tracks("audio"), audioLang)?.takeIf { !it.selected }?.let { setProp("aid", it.id.toString()) }
                 val selectExternal = own == null && pick != SUB_OFF
                 // Only the subtitle that will show is loaded (like CloudStream): mpv parses every added file on its
                 // playback thread, and episodes often offer 200+ subtitles, which made playback hitch. The first
@@ -284,16 +286,18 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
         synchronized(recentLog) { recentLog.clear() }
         val cfg = MpvOptions.map(source)
         for ((k, v) in cfg.options) setProp(k, v)
+        setProp("aid", "auto") // a track number picked in the last file means nothing in this one
+        audioLang = source.audioLang
         // External subtitles are added on MPV_EVENT_FILE_LOADED (setting sub-files up front did not attach them).
         setProp("sub-files", "")
         pendingSubs = cfg.subtitles
         // Built-in tracks in the preferred language are picked automatically (the external one, if any, wins: added + selected later).
         cfg.subtitles.firstOrNull()?.lang?.let { l -> setProp("slang", MpvOptions.langCodes(l).joinToString(",")) }
-        setProp("pause", "no")
         log.info("Opening ${redactUrl(cfg.url)} (headers: ${source.headers.keys.joinToString().ifEmpty { "none" }}" +
             (if (source.referer.isNullOrBlank()) "" else ", referer") + "); ${cfg.subtitles.size} subtitle(s)" +
             cfg.subtitles.take(8).joinToString(", ", ": ") { it.lang + if (it.headers.isEmpty()) "" else " [${it.headers.keys.joinToString("/")}]" })
         cmd("loadfile", cfg.url, "replace")
+        setProp("pause", "no") // after loadfile: a file that just ended would pause itself again before the new one loads
     }
 
     /**
@@ -311,13 +315,18 @@ class LibMpvPlayer(private val api: MpvApi = MpvApi.load(), val renderMode: Bool
         val own = tracks("sub").filter { !it.external }
         if (own.isEmpty()) return null
         val usable = own.filter { !it.forced }.ifEmpty { own } // "forced" = signs/songs only
-        fun matching(lang: String): MediaTrack? {
-            if (lang.isBlank()) return null
-            val codes = MpvOptions.langCodes(lang)
-            return usable.firstOrNull { t -> codes.any { c -> c.equals(t.lang, true) } || t.title?.contains(lang, true) == true }
-        }
         val wanted = if (pick.startsWith(SUB_EMBEDDED_PREFIX)) pick.removePrefix(SUB_EMBEDDED_PREFIX) else ""
-        return matching(wanted) ?: matching(preferredSubLang) ?: usable.first()
+        return matching(usable, wanted) ?: matching(usable, preferredSubLang) ?: usable.first()
+    }
+
+    @Volatile private var audioLang = ""
+
+    /** The track in [lang] (the one playing, if it is), or null. */
+    private fun matching(tracks: List<MediaTrack>, lang: String): MediaTrack? {
+        if (lang.isBlank()) return null
+        val codes = MpvOptions.langCodes(lang)
+        val fit = tracks.filter { t -> codes.any { c -> c.equals(t.lang, true) } || t.title?.contains(lang, true) == true }
+        return fit.firstOrNull { it.selected } ?: fit.firstOrNull()
     }
 
     companion object {

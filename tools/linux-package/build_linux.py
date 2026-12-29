@@ -4,7 +4,7 @@ Builds Streamlet's Linux packages without a Linux machine (jpackage only targets
   streamlet-<version>-linux-x64.tar.gz   portable: extract anywhere, run streamlet/bin/streamlet
   streamlet_<version>_amd64.deb          Debian / Ubuntu / Mint: installs to /opt/streamlet, depends on libmpv
 
-Both bundle a Linux JDK (the same Temurin 17 the Windows installer bundles). CI's jpackage .deb/.rpm (release.yml)
+Both bundle a Linux JDK (the same Temurin 17 the Windows installer bundles), or without --jdk use the system's Java 17. CI's jpackage .deb/.rpm (release.yml)
 remain the official ones; this exists for building on Windows.
 
   ./gradlew --no-configuration-cache :desktop-app:linuxLibs
@@ -15,7 +15,8 @@ remain the official ones; this exists for building on Windows.
 import argparse, gzip, hashlib, io, os, tarfile, time
 
 APP = "streamlet"
-JVM_ARGS = "-Xmx4g --enable-native-access=ALL-UNNAMED -Dfile.encoding=UTF-8 -Dcompose.application.configure.swing.globals=true"
+SYSTEM_JAVA = "/usr/lib/jvm/java-17-openjdk-amd64"  # Debian / Ubuntu openjdk-17-jre
+JVM_ARGS = "-Xmx4g -XX:G1PeriodicGCInterval=15000 --enable-native-access=ALL-UNNAMED -Dfile.encoding=UTF-8 -Dcompose.application.configure.swing.globals=true"
 
 LAUNCHER = """#!/bin/sh
 # Streamlet launcher: the bundled Java runtime, the app's jars.
@@ -43,7 +44,7 @@ Section: video
 Priority: optional
 Architecture: amd64
 Maintainer: Streamlet <streamlet@users.noreply.github.com>
-Depends: libmpv2 | libmpv1, libasound2t64 | libasound2, libx11-6, libxext6, libxi6, libxrender1, libxtst6, libfreetype6, libfontconfig1, zlib1g, libgl1
+Depends: {java}libmpv2 | libmpv1, libasound2t64 | libasound2, libx11-6, libxext6, libxi6, libxrender1, libxtst6, libfreetype6, libfontconfig1, zlib1g, libgl1
 Installed-Size: {size_kb}
 Homepage: https://github.com/Akshit-Vengala/streamlet
 Description: Streamlet: a desktop player for CloudStream extensions
@@ -128,7 +129,7 @@ def ar(members):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--libs", required=True); a.add_argument("--jdk", required=True)
+    a.add_argument("--libs", required=True); a.add_argument("--jdk")
     a.add_argument("--icon", required=True); a.add_argument("--version", required=True)
     a.add_argument("--out", required=True)
     o = a.parse_args()
@@ -146,7 +147,8 @@ def main():
             t.add(base + "lib/app/" + j, open(os.path.join(o.libs, j), "rb").read())
         t.add(base + "lib/app/resources/.keep", b"")
         t.add(base + "lib/" + APP + ".png", icon)
-        add_jdk(t, o.jdk, base + "lib/runtime/")
+        if o.jdk: add_jdk(t, o.jdk, base + "lib/runtime/")
+        else: t.link(base + "lib/runtime", SYSTEM_JAVA)
         return t
 
     # Portable tarball.
@@ -154,6 +156,7 @@ def main():
     port.add("streamlet.desktop", DESKTOP.format(exec="streamlet", icon="streamlet").encode())
     port.add("README.txt", (
         "Streamlet {v} for Linux (x86_64)\n\nRun:  ./bin/streamlet\n\n"
+        + ("" if o.jdk else f"Needs Java 17 in {SYSTEM_JAVA} (sudo apt install openjdk-17-jre)\n\n") +
         "Video playback needs libmpv from your distribution:\n"
         "  Debian/Ubuntu: sudo apt install libmpv2   (Ubuntu 22.04: libmpv1)\n"
         "  Fedora:        sudo dnf install mpv-libs\n  Arch:          sudo pacman -S mpv\n\n"
@@ -168,7 +171,7 @@ def main():
     data.add("usr/share/applications/streamlet.desktop", DESKTOP.format(exec="/opt/streamlet/bin/streamlet", icon="streamlet").encode())
     data.add("usr/share/icons/hicolor/512x512/apps/streamlet.png", icon)
     ctl = Tree()
-    ctl.add("control", CONTROL.format(version=o.version, size_kb=data.size() // 1024).encode())
+    ctl.add("control", CONTROL.format(version=o.version, java="" if o.jdk else "openjdk-17-jre, ", size_kb=data.size() // 1024).encode())
     ctl.add("postinst", POSTINST.encode(), 0o755)
     ctl.add("postrm", POSTINST.encode(), 0o755)
     md5 = "".join(f"{hashlib.md5(d).hexdigest()}  {p}\n" for p, (_, d, tg) in sorted(data.entries.items()) if d is not None)

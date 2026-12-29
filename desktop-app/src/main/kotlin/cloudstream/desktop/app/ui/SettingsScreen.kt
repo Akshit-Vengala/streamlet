@@ -92,6 +92,7 @@ private fun PlayerSection(c: AppController) {
     val st = c.services.settings
     val quality by st.defaultQuality.collectAsStateCompat()
     val lang by st.subtitleLang.collectAsStateCompat()
+    val audio by st.audioLang.collectAsStateCompat()
     val player by st.playerChoice.collectAsStateCompat()
     val back by st.seekBackSeconds.collectAsStateCompat()
     val fwd by st.seekForwardSeconds.collectAsStateCompat()
@@ -105,6 +106,9 @@ private fun PlayerSection(c: AppController) {
         }
         SettingRow("Preferred quality", "Sources closest to this (at or below it first) are tried first.") {
             Dropdown(AppSettings.qualityChoices.firstOrNull { it.first == quality }?.second ?: "${quality}p", AppSettings.qualityChoices, { it.second }) { st.setDefaultQuality(it.first) }
+        }
+        SettingRow("Preferred audio language", "Sources in this language are tried first, and its track is picked when a video has several.") {
+            Dropdown(audio.ifBlank { "Any" }, listOf("") + cloudstream.desktop.app.tv.TV_LANGUAGES, { it.ifBlank { "Any" } }) { st.setAudioLang(it) }
         }
         if (cloudstream.desktop.contracts.Os.isWindows) {
             val root = c.services.rootDir

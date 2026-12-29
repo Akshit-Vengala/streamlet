@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -77,34 +79,43 @@ object ImageCache {
     /** Decoded pixels kept in memory (4 bytes per pixel). */
     private const val MEMORY_BUDGET = 64L shl 20
     /** Small JPEGs kept on disk; the least recently used go first. */
-    private const val DISK_BUDGET = 100L shl 20
+    private const val DISK_BUDGET = 200L shl 20
     val diskDir: java.io.File get() = java.io.File(cloudstream.desktop.contracts.AppDirs.root, "cache/images")
-    private class Entry(val bmp: ImageBitmap?) { val bytes = bmp?.let { it.width.toLong() * it.height * 4 } ?: 0L }
+    /** An artwork, or null for one that failed to load. In use from [load] until [release]. */
+    class Entry internal constructor(val bmp: ImageBitmap?) {
+        internal val bytes = bmp?.let { it.width.toLong() * it.height * 4 } ?: 0L
+        internal var users = 0
+        internal var evicted = false
+    }
     private var used = 0L
     private val map = LinkedHashMap<String, Entry>(64, 0.75f, true)
     private val client by lazy {
         HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(8)).build()
     }
 
-    @Synchronized private fun cached(key: String): Pair<Boolean, ImageBitmap?> = map[key]?.let { true to it.bmp } ?: (false to null)
-    @Synchronized private fun put(key: String, v: ImageBitmap?) {
-        val e = Entry(v)
-        map.put(key, e)?.let { used -= it.bytes }
+    @Synchronized private fun cached(key: String): Entry? = map[key]?.also { it.users++ }
+    @Synchronized internal fun put(key: String, v: ImageBitmap?): Entry {
+        val e = Entry(v).also { it.users = 1 }
+        map.put(key, e)?.let(::evict)
         used += e.bytes
-        // Evicted bitmaps are left to the GC: one may still be on screen, so it is never closed here.
         val it = map.entries.iterator()
-        while (used > MEMORY_BUDGET && it.hasNext()) { val old = it.next(); if (old.value === e) continue; used -= old.value.bytes; it.remove() }
+        while (used > MEMORY_BUDGET && it.hasNext()) { val old = it.next().value; if (old === e) continue; it.remove(); evict(old) }
+        return e
     }
+    // Freed by hand: the pixels (and the GPU's copy, which lives as long) are outside the Java heap, so the GC sees no
+    // reason to run and they piled up to a GB while scrolling. One still on screen is freed by its last [release].
+    private fun evict(e: Entry) { used -= e.bytes; e.evicted = true; if (e.users == 0) e.bmp?.asSkiaBitmap()?.close() }
+    @Synchronized fun release(e: Entry) { if (--e.users == 0 && e.evicted) e.bmp?.asSkiaBitmap()?.close() }
 
     /**
      * Fetches (or reads the small copy from disk), decodes and downscales to at most [maxPx] on the longest side, all
      * on IO. (makeFromEncoded alone is a LAZY image: the full-size decode then happened on the render thread when it
      * first scrolled into view, and the 2000x3000 original was resampled every frame - the scrolling stutter.)
+     * The caller must [release] what it gets once that is no longer drawn.
      */
-    suspend fun load(url: String, maxPx: Int = TILE_PX): ImageBitmap? {
+    suspend fun load(url: String, maxPx: Int = TILE_PX): Entry {
         val key = "$maxPx|$url"
-        val (hit, v) = cached(key)
-        if (hit) return v
+        cached(key)?.let { return it }
         val bmp = withContext(Dispatchers.IO) {
             runCatching {
                 val file = diskFile(key)
@@ -121,8 +132,7 @@ object ImageCache {
                 }
             }.getOrNull()
         }
-        put(key, bmp)
-        return bmp
+        return put(key, bmp)
     }
 
     private fun toBitmap(img: org.jetbrains.skia.Image): ImageBitmap = try { img.toComposeImageBitmap() } finally { img.close() }
@@ -170,11 +180,12 @@ const val BACKDROP_PX = 1280
 
 @Composable
 fun RemoteImage(url: String?, modifier: Modifier = Modifier, placeholderText: String = "", contentScale: ContentScale = ContentScale.Crop, maxPx: Int = TILE_PX) {
-    var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    var art by remember(url) { mutableStateOf<ImageCache.Entry?>(null) }
     val fetchable = !url.isNullOrBlank() && url.startsWith("http")
     var loading by remember(url) { mutableStateOf(fetchable) }
-    LaunchedEffect(url) { if (fetchable) { bmp = ImageCache.load(url!!, maxPx); loading = false } }
-    val b = bmp
+    LaunchedEffect(url) { if (fetchable) { art = ImageCache.load(url!!, maxPx); loading = false } }
+    DisposableEffect(url) { onDispose { art?.let(ImageCache::release) } }
+    val b = art?.bmp
     if (b != null) {
         Image(b, null, modifier, contentScale = contentScale)
     } else if (loading) {

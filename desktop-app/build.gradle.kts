@@ -23,6 +23,10 @@ dependencies {
     implementation(project(":core"))
 
     implementation(libs.kotlinx.coroutines.core)
+    // The TV host streams through the extensions' HTTP client; the runtime copies come with library-jvm (same versions).
+    compileOnly("com.squareup.okhttp3:okhttp:5.3.2")
+    compileOnly("com.github.Blatzar:NiceHttp:0.4.18")
+    testImplementation("com.squareup.okhttp3:okhttp:5.3.2")
     compileOnly("org.jsoup:jsoup:1.22.1") // Addic7ed scraping; the runtime copy comes with library-jvm (same version)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:${libs.versions.coroutines.get()}")
     implementation(compose.desktop.currentOs) {
@@ -55,6 +59,7 @@ sourceSets["main"].resources.srcDir(generateBuildInfo)
 
 val appJvmArgs = listOf(
     "-Xmx4g", // plugin conversion (dex2jar) of the biggest plugins (~7 MB of dex) needs just over 3 GB
+    "-XX:G1PeriodicGCInterval=15000", // ms; an idle JVM otherwise never returns the ~4 GB a conversion took
     "--enable-native-access=ALL-UNNAMED", // JNA / skiko / JCEF
     "-Dfile.encoding=UTF-8",
 )
@@ -131,7 +136,7 @@ dependencies { linuxSkiko("org.jetbrains.skiko:skiko-awt-runtime-linux-x64:$skik
 tasks.register("linuxLibs") {
     val out = layout.buildDirectory.dir("packaging/linux-libs")
     dependsOn(packagingLibs, tasks.named("jar"))
-    inputs.files(linuxSkiko)
+    inputs.files(linuxSkiko, tasks.named("jar"), layout.buildDirectory.dir("packaging/libs"))
     outputs.dir(out)
     doLast {
         val src = layout.buildDirectory.dir("packaging/libs").get().asFile
@@ -189,6 +194,7 @@ tasks.withType<JavaExec>().configureEach {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    systemProperty("cloudstream.data", layout.buildDirectory.dir("test-data").get().asFile.path) // never the user's own data folder
     maxHeapSize = "1g"
     // Full causes in the console (CI logs are all there is when a test fails there).
     testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL; showCauses = true; showStackTraces = true }

@@ -1,6 +1,7 @@
 package cloudstream.desktop.app.vm
 
 import cloudstream.desktop.app.AppSettings
+import cloudstream.desktop.app.StreamInfo
 import cloudstream.desktop.app.domain.EpisodeItem
 import cloudstream.desktop.app.domain.MediaCard
 import cloudstream.desktop.app.domain.MediaDetails
@@ -172,7 +173,7 @@ class DetailsViewModel(
             val distinct = synchronized(links) { links.distinctBy { it.url } }
             rawLinks = distinct
             settings.noteSources(distinct.map { it.source }.distinct())
-            val ordered = settings.order(distinct)
+            val ordered = order(distinct)
             _state.update { s ->
                 if (s.links.episode?.data != episode.data) return@update s // a newer lookup replaced this one
                 s.copy(links = s.links.copy(
@@ -222,8 +223,25 @@ class DetailsViewModel(
 
     /** Re-sort after the priority / hidden settings changed. */
     fun reorder() = _state.update { s ->
-        val ordered = settings.order(rawLinks)
+        val ordered = order(rawLinks)
         s.copy(links = s.links.copy(links = ordered, hiddenCount = rawLinks.size - ordered.size))
+    }
+
+    /** What was found out about the links so far, by url. */
+    private val streams = java.util.concurrent.ConcurrentHashMap<String, StreamInfo>()
+    private fun order(links: List<SourceLink>) = settings.order(links.map { l -> streams[l.url]?.let { l.copy(audio = it.audio, lengthMs = it.lengthMs, fileId = it.fileId) } ?: l }
+        .map { if (it.fileKey in adClips) it.copy(adClip = true) else it })
+
+    /** Files ([SourceLink.fileKey]) that open with an ad. */
+    private val adClips = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Synchronized fun noteAdClip(fileKey: String) { if (adClips.add(fileKey)) reorder() }
+
+    /** Something was found out about the stream at [url]: shown, and used for the order. */
+    @Synchronized fun noteStream(url: String, info: StreamInfo) {
+        val old = streams[url] ?: StreamInfo()
+        // The tracks of the file playing are the truth; its length only fills a gap (a live stream's keeps growing).
+        val now = StreamInfo(info.audio.ifEmpty { old.audio }, if (old.lengthMs > 0) old.lengthMs else info.lengthMs, old.fileId.ifEmpty { info.fileId })
+        if (now != old) { streams[url] = now; reorder() }
     }
 
     /** All links of the current lookup, hidden ones included, in arrival order. */

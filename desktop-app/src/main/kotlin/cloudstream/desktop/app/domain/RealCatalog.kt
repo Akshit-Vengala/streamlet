@@ -2,6 +2,7 @@ package cloudstream.desktop.app.domain
 
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.AnimeSearchResponse
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.LiveStreamLoadResponse
@@ -9,9 +10,11 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TorrentLoadResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.fixUrl
 import com.lagradost.cloudstream3.utils.ExtractorLink
 
@@ -72,7 +75,8 @@ class RealProvider(val api: MainAPI) : Provider {
     private fun SearchResponse.toCard() =
         MediaCard(this@RealProvider.name, this.name, url, posterUrl, type?.name, quality?.name,
             // CloudStream shows it like Score.toStringNull(0.1, 10, 1): nothing below 0.1.
-            score = runCatching { score?.toDouble(10) }.getOrNull()?.takeIf { it >= 0.1 })
+            score = runCatching { score?.toDouble(10) }.getOrNull()?.takeIf { it >= 0.1 },
+            year = when (this) { is MovieSearchResponse -> year; is TvSeriesSearchResponse -> year; is AnimeSearchResponse -> year; else -> null })
 
     private fun ExtractorLink.toSource() = SourceLink(
         source = source, name = name, url = url, referer = referer, quality = quality,

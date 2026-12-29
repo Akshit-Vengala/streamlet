@@ -41,6 +41,11 @@ class AppSettings(
     private val _subtitleLang = MutableStateFlow(str("subtitleLang") ?: "English")
     val subtitleLang: StateFlow<String> = _subtitleLang.asStateFlow()
 
+    private val _audioLang = MutableStateFlow(str("audioLang") ?: "")
+    /** Preferred spoken language, as an English name; "" = whatever the source starts with. */
+    val audioLang: StateFlow<String> = _audioLang.asStateFlow()
+    fun setAudioLang(l: String) { _audioLang.value = l; kv.set("ui/audioLang", l) }
+
     private val _player = MutableStateFlow(str("player")?.let { n -> PlayerChoice.entries.firstOrNull { it.name == n } } ?: PlayerChoice.Auto)
     val playerChoice: StateFlow<PlayerChoice> = _player.asStateFlow()
 
@@ -60,6 +65,14 @@ class AppSettings(
     private val _hidden = MutableStateFlow(lines("hiddenSources").toSet())
     /** Source names never offered or auto-played. */
     val hiddenSources: StateFlow<Set<String>> = _hidden.asStateFlow()
+
+    private val _adFiles = MutableStateFlow(lines("adFiles").toSet())
+    /** Files the user marked as having ads in the picture (see [adKeys]): tried last. */
+    val adFiles: StateFlow<Set<String>> = _adFiles.asStateFlow()
+    fun setHasAds(l: cloudstream.desktop.app.domain.SourceLink, ads: Boolean) {
+        val next = if (ads) (_adFiles.value + adKeys(l)).toList().takeLast(1000).toSet() else _adFiles.value - adKeys(l)
+        _adFiles.value = next; kv.set("ui/adFiles", next.joinToString("\n"))
+    }
 
     private val _known = MutableStateFlow(lines("knownSources").toSet())
     /** Every source name seen so far, so Settings can offer them for ranking. */
@@ -178,9 +191,9 @@ class AppSettings(
         _known.value = next; kv.set("ui/knownSources", next.sorted().joinToString("\n"))
     }
 
-    /** [links] in play order for this profile: hidden sources removed, then priority rank, then quality fit. */
+    /** [links] in play order for this profile: hidden sources removed, then sorted (see [orderSources]). */
     fun order(links: List<cloudstream.desktop.app.domain.SourceLink>) =
-        if (_raw.value) links else orderSources(links, _priority.value, _hidden.value, _defaultQuality.value)
+        if (_raw.value) links else orderSources(links, _priority.value, _hidden.value, _defaultQuality.value, _audioLang.value, _adFiles.value)
 
     fun setDefaultQuality(q: Int) { _defaultQuality.value = q; kv.set("ui/defaultQuality", q) }
     fun setSubtitleLang(l: String) { _subtitleLang.value = l; kv.set("ui/subtitleLang", l) }
@@ -239,12 +252,14 @@ fun serverKey(name: String): String {
 }
 
 /**
- * Play order: drop [hidden] sources (see [isHiddenSource], case-insensitive), then sort by position in
+ * Play order: drop [hidden] sources (see [isHiddenSource], case-insensitive), then sort: files marked as
+ * having ads ([adFiles]) last, then by spoken language (see [audioFit]; [audioLang] "" = no preference), then the ones
+ * that open with an ad or probably have some (see [AdClips], [longerThanUsual]) after the others, then by position in
  * [priority] (unlisted after all listed), then by how well the quality fits [preferred] (best fit first, see
  * [pickBest]), then playable links before unsupported ones. Stable, so the plugin's own order breaks ties.
  */
 fun orderSources(
-    links: List<cloudstream.desktop.app.domain.SourceLink>, priority: List<String>, hidden: Set<String>, preferred: Int,
+    links: List<cloudstream.desktop.app.domain.SourceLink>, priority: List<String>, hidden: Set<String>, preferred: Int, audioLang: String = "", adFiles: Set<String> = emptySet(),
 ): List<cloudstream.desktop.app.domain.SourceLink> {
     val rankOf = priority.withIndex().associate { (i, n) -> n.lowercase() to i }
     fun q(l: cloudstream.desktop.app.domain.SourceLink) =
@@ -254,8 +269,9 @@ fun orderSources(
         val v = q(l)
         return if (preferred == 0 || v <= preferred) -v.toLong() else 1_000_000L + v
     }
+    val longer = longerThanUsual(links, adFiles)
     return links.filterNot { l -> isHiddenSource(l, hidden) }
-        .sortedWith(compareBy({ !it.playable }, { rankOf[it.source.lowercase()] ?: Int.MAX_VALUE }, { fit(it) }))
+        .sortedWith(compareBy({ !it.playable }, { hasAds(it, adFiles) }, { audioFit(it, audioLang) }, { it.adClip || it.url in longer }, { rankOf[it.source.lowercase()] ?: Int.MAX_VALUE }, { fit(it) }))
 }
 
 /** Playable links found at which the loading screen starts playing without waiting for the lookup to end. */

@@ -195,7 +195,9 @@ fun DownloadDialog(
             // Best = the preferred quality (Settings → Player): the highest at or below it; sources above it only when
             // nothing fits. Equal qualities keep the priority order. "Auto" streams are capped when downloading.
             val prefQ = settings.defaultQuality.value
-            val best = cloudstream.desktop.app.pickBest(ordered.filter { downloadable(it) }, prefQ) { it.quality }
+            // Only among the sources that fit the preferred audio language best.
+            val byLanguage = ordered.filter { downloadable(it) }.groupBy { cloudstream.desktop.app.audioFit(it, settings.audioLang.value) }
+            val best = cloudstream.desktop.app.pickBest(byLanguage.minByOrNull { it.key }?.value.orEmpty(), prefQ) { it.quality }
             if (best != null) {
                 val above = prefQ > 0 && best.quality > prefQ && best.quality != 400
                 PrimaryButton("Download best: ${best.source.ifBlank { best.name }} · ${if (best.quality == 0 && prefQ > 0) "up to ${prefQ}p" else best.qualityLabel}", { download(best) }, leading = "⤓")

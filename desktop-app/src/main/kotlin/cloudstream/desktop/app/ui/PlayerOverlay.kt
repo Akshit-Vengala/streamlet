@@ -139,6 +139,10 @@ class PlayerUi {
     /** Hidden sources / servers (never listed or played); a name is a whole source or one server ("Source [Server 1]"). */
     var hiddenSources by mutableStateOf(emptyList<String>())
     var onHideSource: (String) -> Unit = {}
+    /** Files marked as having ads (see [cloudstream.desktop.app.adKeys]). */
+    var adFiles by mutableStateOf(emptySet<String>())
+    /** Marks the file playing as having ads and moves on to another; pressed on a marked one: takes the mark off. */
+    var onHasAds: () -> Unit = {}
     var onUnhideSource: (String) -> Unit = {}
 
     var onBack: () -> Unit = {}
@@ -428,6 +432,10 @@ fun PlayerControls(ui: PlayerUi, toasts: Flow<String>) {
                     ui.current?.let { cur ->
                         Text("${cur.name.ifBlank { cur.source }}  ·  ${cur.qualityLabel}", color = Color(0xFFA0A0AA), fontSize = 12.sp, maxLines = 1)
                     }
+                }
+                ui.current?.takeIf { !it.isLocalFile }?.let { cur ->
+                    val marked = cloudstream.desktop.app.hasAds(ui.sources.firstOrNull { it.url == cur.url } ?: cur, ui.adFiles)
+                    PlayerIconButton(if (marked) "⚑  Marked: has ads" else "⚑  Has ads") { ui.onHasAds(); poke() }
                 }
                 PlayerIconButton(if (ui.fullscreen) "⤡  Exit full screen" else "⤢  Full screen") { ui.onFullscreen() }
             }
@@ -973,6 +981,7 @@ private fun SourcesDialog(ui: PlayerUi, onClose: () -> Unit) {
                         PlayerIconButton("⚙  Priority") { editPriority = true }
                     }
                     Spacer(Modifier.height(8.dp))
+                    val longer = remember(ui.sources, ui.adFiles) { cloudstream.desktop.app.longerThanUsual(ui.sources, ui.adFiles) }
                     LazyColumn(Modifier.fillMaxSize()) {
                         items(if (ui.raw) ui.sources else ui.sources.filter { it.playable }, key = { it.url }) { l ->
                             val sel = l.url == pickSource?.url
@@ -994,7 +1003,15 @@ private fun SourcesDialog(ui: PlayerUi, onClose: () -> Unit) {
                                     Text("  ⊘", Modifier.clip(RoundedCornerShape(4.dp)).clickable { hideAt = androidx.compose.ui.geometry.Offset(560f, 30f) }
                                         .padding(horizontal = 4.dp), color = Color(0xFF8A8A94), fontSize = 14.sp)
                                 }
-                                if (l.source.isNotBlank() && l.source != l.name) Text(l.source, color = Color(0xFF8A8A94), fontSize = 11.sp, modifier = Modifier.padding(start = 22.dp))
+                                val about = listOfNotNull(
+                                    l.source.takeIf { it.isNotBlank() && it != l.name },
+                                    l.audio.filter { it != "?" }.takeIf { it.isNotEmpty() }?.let { "Audio: " + it.joinToString() },
+                                ).joinToString("  ·  ")
+                                val ads = if (cloudstream.desktop.app.hasAds(l, ui.adFiles)) "Marked: has ads"
+                                    else if (l.adClip) "Opens with a betting ad"
+                                    else longer[l.url]?.let { "May have ads: ${fmtTime(it)} longer than the others" }
+                                if (ads != null) Text(ads, color = Color(0xFFFFB74D), fontSize = 11.sp, modifier = Modifier.padding(start = 22.dp))
+                                if (about.isNotEmpty()) Text(about, color = Color(0xFF8A8A94), fontSize = 11.sp, modifier = Modifier.padding(start = 22.dp))
                                 if (ui.raw) Text(
                                     "${l.url}${if (l.referer.isNotBlank()) "\nreferer=${l.referer}" else ""}${if (l.headers.isNotEmpty()) "\nheaders=${l.headers}" else ""}",
                                     color = Color(0xFF8A8F99), fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(start = 22.dp),

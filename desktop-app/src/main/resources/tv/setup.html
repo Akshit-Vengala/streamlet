@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streamlet TV host</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; background: #111318; color: #e8eaf0; max-width: 720px; margin: 0 auto; padding: 24px 16px 64px; }
+  [hidden] { display: none !important; }
+  h1 { font-size: 24px; } h2 { font-size: 18px; margin-top: 32px; }
+  input, select, button { font: inherit; min-height: 44px; border-radius: 8px; border: 1px solid #3a4050; background: #1c2028; color: inherit; padding: 0 12px; }
+  button { background: #2f6fed; border-color: #2f6fed; cursor: pointer; } button.quiet { background: none; border-color: #3a4050; }
+  button:disabled { opacity: .5; }
+  :focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
+  form, .row { display: flex; gap: 8px; align-items: center; } form input { flex: 1; min-width: 0; }
+  .row { padding: 8px 0; border-bottom: 1px solid #232834; } .row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  details { border: 1px solid #232834; border-radius: 8px; margin-top: 8px; padding: 0 12px; } details[open] { padding-bottom: 12px; }
+  summary { cursor: pointer; padding: 10px 0; } summary small { display: inline; margin-left: 8px; } .find { flex: 1; min-width: 0; }
+  .row label { flex: 1; } small { color: #a4abba; display: block; } .bad { color: #ff9b8f; }
+</style>
+<h1>Streamlet TV host</h1>
+<form id="login"><input id="code" aria-label="Setup code" placeholder="Setup code (from the host's log)" autocomplete="off" autocapitalize="none" spellcheck="false"><button>Open</button></form>
+<p id="status" role="status"></p>
+<main id="main" hidden>
+  <h2>Installed extensions</h2><div id="installed"></div>
+  <h2>Add extensions</h2>
+  <p><small>Extensions are programs that run on this host. Only add repositories you trust.</small></p>
+  <form id="repo"><input id="url" aria-label="Repository address" placeholder="Repository address or short code" inputmode="url" autocapitalize="none" spellcheck="false"><button>Add</button></form>
+  <div id="repos"></div>
+  <h2>Playback</h2><div id="settings"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const labels = { homeProvider: "Home screen from", audioLang: "Spoken language", subtitleLang: "Subtitles", quality: "Preferred quality", dns: "DNS" };
+let code = localStorage.code || "", shown = "";
+
+// Names come from repositories: always set as text, never as HTML.
+function el(tag, props = {}, ...children) { const e = Object.assign(document.createElement(tag), props); e.append(...children); return e; }
+function row(title, about, bad, ...buttons) {
+  return el("div", { className: "row" }, el("div", {}, title, el("small", { className: bad ? "bad" : "", textContent: about || "" })), ...buttons);
+}
+const button = (text, action, quiet, busy) => el("button", { textContent: text, className: quiet ? "quiet" : "", disabled: !!busy, onclick: e => {
+  if (e.target.textContent.startsWith("Remove")) { e.target.textContent = "Sure?"; e.target.onblur = () => { e.target.textContent = text; }; } // one press of OK is too easy
+  else call(action);
+} });
+
+async function call(action) {
+  try {
+    const r = await fetch("/setup", { method: action ? "POST" : "GET", headers: { "X-Setup-Code": code }, body: action && JSON.stringify(action) });
+    const s = await r.json();
+    if (r.status === 401) { $("main").hidden = true; $("login").hidden = false; if (code) $("status").textContent = s.error; code = ""; localStorage.removeItem("code"); return; }
+    if (!r.ok) { $("status").textContent = s.error; return; }
+    localStorage.code = code; $("login").hidden = true; $("main").hidden = false;
+    const text = JSON.stringify(s);
+    if (text !== shown && !document.activeElement?.matches("select, .find")) { const first = !shown; shown = text; draw(s); if (first) buttons()[0].focus(); }
+  } catch { $("status").textContent = "The host does not answer."; }
+}
+
+// What the viewer opened and typed, by repository: the list is redrawn while an install runs.
+const opened = new Map(), typed = new Map();
+function repo(r, only) {
+  const rows = r.plugins.map(p => row(p.name, p.busy || p.about, false, button("Install", { do: "install", url: r.url, name: p.id }, false, p.busy)));
+  const none = el("p", { textContent: r.plugins.length ? "No source matches." : "Nothing left to install." });
+  const find = el("input", { type: "search", className: "find", placeholder: "Search in " + r.name, value: typed.get(r.url) || "", autocapitalize: "none", ariaLabel: "Search in " + r.name });
+  const filter = () => {
+    const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+    r.plugins.forEach((p, i) => rows[i].hidden = !words.every(w => (p.name + " " + p.about).toLowerCase().includes(w)));
+    none.hidden = rows.some(e => !e.hidden);
+  };
+  find.oninput = () => { typed.set(r.url, find.value); filter(); };
+  filter();
+  const title = el("summary", {}, el("strong", { textContent: r.name }),
+    el("small", { className: r.error ? "bad" : "", textContent: r.error || (r.loading ? "Loading..." : r.plugins.length + " to install") }));
+  const box = el("details", { open: opened.get(r.url) ?? only }, title,
+    el("div", { className: "row" }, find, button("Remove repo", { do: "removeRepo", url: r.url }, true)), el("small", { textContent: r.url }), ...rows, none);
+  box.dataset.url = r.url;
+  title.onclick = () => opened.set(r.url, !box.open);
+  return box;
+}
+
+// Redrawn while an install runs: a remote control must find its focus where it was, or on the nearest button left.
+const buttons = () => [...$("main").querySelectorAll("button, select, input, summary")]
+  .filter(e => !e.closest("[hidden]") && (e.tagName === "SUMMARY" || !e.closest("details:not([open])")));
+function draw(s) {
+  const box = document.activeElement?.closest("#installed, details"), key = box?.dataset.url ?? box?.id;
+  const inBox = b => buttons().filter(e => !b || b.contains(e));
+  const at = inBox(box).indexOf(document.activeElement);
+  $("status").textContent = s.error || s.message || "";
+  $("settings").replaceChildren(...Object.keys(labels).map(k => {
+    const select = el("select", { id: k, onchange: e => { const v = e.target.value; e.target.blur(); call({ do: "settings", [k]: v }); } },
+      ...s.choices[k].map(([v, t]) => el("option", { value: v, textContent: t })));
+    select.value = s.settings[k];
+    return el("div", { className: "row" }, el("label", { htmlFor: k, textContent: labels[k] }), select);
+  }));
+  $("installed").replaceChildren(...s.installed.map(p => {
+    const blocked = p.blocked.length ? "Blocked, it wants to: " + p.blocked.join(", ") : "";
+    return row(p.name, p.busy || blocked || p.error, !p.busy && (blocked || p.error),
+      ...(blocked ? [button("Allow", { do: "allow", name: p.id }, false, p.busy)] : []), button("Remove", { do: "uninstall", name: p.id }, true, p.busy));
+  }));
+  if (!s.installed.length) $("installed").textContent = "None yet.";
+  $("repos").replaceChildren(...s.repos.map(r => repo(r, s.repos.length === 1)));
+  if (at >= 0 && !document.activeElement?.closest("#main")) {
+    const now = inBox([...document.querySelectorAll("#installed, details")].find(b => (b.dataset.url ?? b.id) === key));
+    (now.slice(at).find(b => !b.disabled) || now.slice(0, at).reverse().find(b => !b.disabled))?.focus();
+  }
+}
+
+$("login").onsubmit = e => { e.preventDefault(); code = $("code").value.trim().toLowerCase(); call(); };
+$("repo").onsubmit = e => { e.preventDefault(); call({ do: "addRepo", url: $("url").value }); $("url").value = ""; };
+if (code) call();
+setInterval(() => { if (code && !$("main").hidden) call(); }, 2000);
+</script>
+</html>

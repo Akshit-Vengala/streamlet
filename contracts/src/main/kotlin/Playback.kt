@@ -23,6 +23,8 @@ data class PlaybackSource(
     val isDash: Boolean,
     val subtitles: List<SubtitleSource>,
     val startMs: Long = 0,
+    /** Audio track to start with when there are several, as an English name; "" = the stream's own choice. */
+    val audioLang: String = "",
 )
 
 data class SubtitleSource(val url: String, val lang: String, val headers: Map<String, String>)

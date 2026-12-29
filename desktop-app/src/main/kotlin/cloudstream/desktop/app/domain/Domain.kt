@@ -22,6 +22,7 @@ data class MediaCard(
     val quality: String? = null,
     /** The provider's score out of 10 (CloudStream's SearchResponse.score), shown as a small badge; null = none. */
     val score: Double? = null,
+    val year: Int? = null,
 )
 
 data class EpisodeItem(
@@ -81,7 +82,17 @@ data class SourceLink(
     val headers: Map<String, String>,
     val isM3u8: Boolean,
     val isDash: Boolean,
+    /** Spoken languages found in the stream itself (English names, "?" = a track that doesn't say); empty = not known. */
+    val audio: List<String> = emptyList(),
+    /** Playing time; 0 = not known. */
+    val lengthMs: Long = 0,
+    /** The same for copies of one file on different servers; "" = not known. */
+    val fileId: String = "",
+    /** Opens with a betting ad, so there are more in the picture later on (see [cloudstream.desktop.app.AdClips]). */
+    val adClip: Boolean = false,
 ) {
+    /** The same for links to one file. */
+    val fileKey: String get() = fileId.ifEmpty { url }
     val qualityLabel: String
         get() = when (quality) { 0 -> "Auto"; 400 -> "?"; 2160 -> "4K"; else -> "${quality}p" }
     val playable: Boolean get() = url.startsWith("http", ignoreCase = true) || isLocalFile
